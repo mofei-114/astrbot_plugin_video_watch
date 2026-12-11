@@ -1119,6 +1119,49 @@ def _build_taste_refine_user_prompt(digest: VideoDigest, persona_profile: str) -
     )
 
 
+def _has_hitchhiked_taste(digest: VideoDigest) -> bool:
+    """Return True when Pass-1 VLM JSON already produced core persona taste fields."""
+    return bool(str(getattr(digest, "persona_affinity", "") or "").strip()) and (
+        getattr(digest, "self_score", None) is not None
+    )
+
+
+def _is_same_provider_id(first_pid: str, second_pid: str) -> bool:
+    a = str(first_pid or "").strip()
+    b = str(second_pid or "").strip()
+    return bool(a and b and a == b)
+
+
+async def _call_with_optional_low_reasoning(
+    fn: Callable[..., Any],
+    *,
+    timeout_s: float,
+    **kwargs: Any,
+) -> Any:
+    """Invoke an AstrBot LLM callable with `reasoning_effort='low'` when supported."""
+    pass_reasoning = False
+    try:
+        sig = inspect.signature(fn)
+        params = sig.parameters
+        if "reasoning_effort" in params or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+        ):
+            pass_reasoning = True
+    except (TypeError, ValueError):
+        pass_reasoning = False
+
+    if pass_reasoning:
+        try:
+            return await asyncio.wait_for(
+                fn(reasoning_effort="low", **kwargs),
+                timeout=timeout_s,
+            )
+        except TypeError as exc:
+            if "reasoning_effort" not in str(exc):
+                raise
+    return await asyncio.wait_for(fn(**kwargs), timeout=timeout_s)
+
+
 async def refine_digest_taste_with_llm(
     digest: VideoDigest,
     *,
@@ -1128,11 +1171,15 @@ async def refine_digest_taste_with_llm(
     llm_fn: Any = None,
     timeout_s: float = 20.0,
     umo: str = "",
+    force_same_provider: bool = False,
 ) -> VideoDigest:
     """Optional second-pass LLM taste refinement keeping ALL objective digest fields untouched.
 
     - Zero-call no-op returning ``digest`` unchanged when ``provider_id`` or
       ``persona_taste_profile`` is empty, or when ``digest`` is pure-ad / non-cacheable.
+    - Also skips redundant second-pass calls when the resolved taste provider is identical
+      to the VLM provider that already hitchhiked ``persona_affinity`` + ``self_score``
+      during Pass 1 (unless ``force_same_provider=True``).
     - Strictly fail-open: any timeout, missing provider, exception, or invalid JSON
       returns the original ``digest`` intact without raising.
     """
@@ -1149,6 +1196,21 @@ async def refine_digest_taste_with_llm(
         return digest
 
     eff_timeout = max(1.0, float(timeout_s))
+    has_inline_taste = _has_hitchhiked_taste(digest)
+
+    if (
+        not force_same_provider
+        and has_inline_taste
+        and clean_pid != "__chat__"
+        and _is_same_provider_id(digest.provider_id, clean_pid)
+    ):
+        logger.debug(
+            "Skipping redundant second-pass taste refinement for %s: Pass-1 provider %s already produced hitchhiked taste.",
+            digest.media_key,
+            clean_pid,
+        )
+        return digest
+
     user_prompt = _build_taste_refine_user_prompt(digest, clean_persona)
 
     try:
@@ -1167,17 +1229,28 @@ async def refine_digest_taste_with_llm(
                 requested_provider_id=clean_pid,
                 umo=umo,
             )
+            effective_target_pid = resolved_pid or _extract_provider_id_generic(provider_obj)
+            if (
+                not force_same_provider
+                and has_inline_taste
+                and _is_same_provider_id(digest.provider_id, effective_target_pid)
+            ):
+                logger.debug(
+                    "Skipping redundant second-pass taste refinement for %s: resolved provider %s matches Pass-1 VLM provider.",
+                    digest.media_key,
+                    effective_target_pid,
+                )
+                return digest
             llm_generate = getattr(context, "llm_generate", None)
             if callable(llm_generate):
                 if not resolved_pid and provider_obj is None:
                     return digest
-                resp = await asyncio.wait_for(
-                    llm_generate(
-                        chat_provider_id=resolved_pid,
-                        prompt=user_prompt,
-                        system_prompt=_TASTE_REFINE_SYSTEM_PROMPT,
-                    ),
-                    timeout=eff_timeout,
+                resp = await _call_with_optional_low_reasoning(
+                    llm_generate,
+                    timeout_s=eff_timeout,
+                    chat_provider_id=resolved_pid,
+                    prompt=user_prompt,
+                    system_prompt=_TASTE_REFINE_SYSTEM_PROMPT,
                 )
                 raw_text = (
                     resp.strip()
@@ -1185,12 +1258,11 @@ async def refine_digest_taste_with_llm(
                     else str(getattr(resp, "completion_text", None) or "").strip()
                 )
             elif provider_obj is not None and callable(getattr(provider_obj, "text_chat", None)):
-                resp = await asyncio.wait_for(
-                    provider_obj.text_chat(
-                        prompt=user_prompt,
-                        system_prompt=_TASTE_REFINE_SYSTEM_PROMPT,
-                    ),
-                    timeout=eff_timeout,
+                resp = await _call_with_optional_low_reasoning(
+                    provider_obj.text_chat,
+                    timeout_s=eff_timeout,
+                    prompt=user_prompt,
+                    system_prompt=_TASTE_REFINE_SYSTEM_PROMPT,
                 )
                 raw_text = (
                     resp.strip()
@@ -2163,6 +2235,17 @@ class VideoUnderstandingEngine:
             taste_provider_id or getattr(self.config, "taste_provider_id", "") or ""
         ).strip()
         if not eff_pid or not persona_taste_profile:
+            return digest
+        if (
+            eff_pid != "__chat__"
+            and _has_hitchhiked_taste(digest)
+            and _is_same_provider_id(digest.provider_id, eff_pid)
+        ):
+            logger.debug(
+                "Skipping redundant second-pass taste refinement for %s: same provider %s already returned hitchhiked taste.",
+                digest.media_key,
+                eff_pid,
+            )
             return digest
         return await refine_digest_taste_with_llm(
             digest,

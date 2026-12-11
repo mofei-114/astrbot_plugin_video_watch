@@ -89,34 +89,53 @@ def _safe_thumb_prefix(media_key: str) -> str:
     return _SAFE_KEY_RE.sub("_", str(media_key or "").strip()).strip("_")
 
 
+def _ensure_part_no_save(part: Any, fallback_dict: dict[str, Any]) -> Any:
+    """Guarantee `_no_save=True` on injected ContentPart objects so they never bloat saved history."""
+    if isinstance(part, dict):
+        part["_no_save"] = True
+        return part
+    mark_fn = getattr(part, "mark_as_temp", None)
+    if callable(mark_fn):
+        try:
+            mark_fn()
+        except Exception:
+            pass
+    if not getattr(part, "_no_save", False):
+        try:
+            setattr(part, "_no_save", True)
+        except Exception:
+            return dict(fallback_dict, _no_save=True)
+    if not getattr(part, "_no_save", False):
+        return dict(fallback_dict, _no_save=True)
+    return part
+
+
 def _make_text_part(text: str) -> Any:
-    """Create an AstrBot TextPart (marked temporary so it doesn't bloat saved history)."""
+    """Create an AstrBot TextPart unconditionally marked `_no_save=True`."""
+    fallback = {"type": "text", "text": text, "_no_save": True}
     try:
         from astrbot.core.agent.message import TextPart
 
         part = TextPart(text=text)
-        if hasattr(part, "mark_as_temp"):
-            part.mark_as_temp()
-        return part
+        return _ensure_part_no_save(part, fallback)
     except ImportError:
-        return {"type": "text", "text": text, "_no_save": True}
+        return fallback
 
 
 def _make_image_url_part(data_uri: str) -> Any:
-    """Create an AstrBot ImageURLPart (marked temporary)."""
+    """Create an AstrBot ImageURLPart unconditionally marked `_no_save=True`."""
+    fallback = {
+        "type": "image_url",
+        "image_url": {"url": data_uri, "id": None},
+        "_no_save": True,
+    }
     try:
         from astrbot.core.agent.message import ImageURLPart
 
         part = ImageURLPart(image_url=ImageURLPart.ImageURL(url=data_uri, id=None))
-        if hasattr(part, "mark_as_temp"):
-            part.mark_as_temp()
-        return part
+        return _ensure_part_no_save(part, fallback)
     except ImportError:
-        return {
-            "type": "image_url",
-            "image_url": {"url": data_uri, "id": None},
-            "_no_save": True,
-        }
+        return fallback
 
 
 def _part_text_value(part: Any) -> str:

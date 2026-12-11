@@ -634,6 +634,18 @@
         "hint": "默认开启。评论发出后分别在约 35 秒与 10 分钟通过游客（无 Cookie）+ 登录态双视角 seek_rpid 核验，识别仅自己可见或被折叠并写入审计记录。",
         "type": "bool",
         "default": true
+      },
+      "exempt_social_watch_from_limit": {
+        "description": "评论 @ 与待看免占每日刷片额度",
+        "hint": "打开后：主人在评论区 @ 或待看清单里的视频不扣每日自主刷片次数（仍记录用量、口味与陪伴记忆）；关闭后：全部统一计入每日上限。",
+        "type": "bool",
+        "default": true
+      },
+      "owner_taste_bias_weight": {
+        "description": "主人推荐/爱看挑片倾向权重",
+        "hint": "0 表示不加权，默认 0.8 温和留意主人通过待看或评论 @ 推荐过的 UP、分区与主题，不绑架角色自身口味（范围 0~3）。",
+        "type": "float",
+        "default": 0.8
       }
     }
   },
@@ -1000,6 +1012,68 @@
         "hint": "单次联网搜索最长等待秒数（3~25 秒，超时自动跳过不影响正常回复）。",
         "type": "int",
         "default": 8
+      },
+      "douyin_enabled": {
+        "description": "开启抖音评论区 @/回复互动（高风控，默认关闭）",
+        "hint": "高风控提醒：抖音网页端评论风控严格，强烈建议仅用专用小号并保持默认关闭或仅回复主人；遇验证码自动冷却熔断 2 小时，绝不绕过验证。",
+        "type": "bool",
+        "default": false
+      },
+      "douyin_poll_interval_minutes": {
+        "description": "抖音评论通知轮询间隔（分钟）",
+        "hint": "后台巡检抖音 @/评论回复通知的间隔分钟数（默认 20 分钟，范围 10~240，不建议过高频率轮询）。",
+        "type": "int",
+        "default": 20
+      },
+      "douyin_reply_scope": {
+        "description": "抖音评论区允许回复范围",
+        "hint": "严格防风控：抖音评论区绝不向陌生路人开放，仅支持「仅回复主人」或「仅回复白名单好友」。",
+        "type": "string",
+        "options": [
+          "owner_only",
+          "whitelist"
+        ],
+        "labels": [
+          "仅回复主人（推荐，最安全）",
+          "仅回复白名单好友"
+        ],
+        "default": "owner_only"
+      },
+      "douyin_owner_id": {
+        "description": "抖音主人标识（数字 ID / 抖音号 / 精确昵称）",
+        "hint": "填写主人的抖音数字 ID、抖音号或精确昵称（填数字 ID 或抖音号不怕对方改昵称）；未配置主人且无白名单时不会回复任何抖音评论。",
+        "type": "string",
+        "default": ""
+      },
+      "douyin_whitelist_ids": {
+        "description": "抖音评论互动白名单标识",
+        "hint": "白名单模式下允许回复的抖音好友列表，支持填写数字 ID、抖音号或精确昵称（逗号或换行分隔）。",
+        "type": "list",
+        "items": {
+          "type": "string"
+        },
+        "default": []
+      },
+      "douyin_whitelist_bindings": {
+        "description": "抖音评论白名单→陪伴私聊绑定",
+        "hint": "将抖音评论白名单好友与对应陪伴私聊对象绑定（格式：抖音标识=私聊会话目标|称呼|抖音昵称|备注），回复时沿用对应私聊人格与记忆。",
+        "type": "list",
+        "items": {
+          "type": "string"
+        },
+        "default": []
+      },
+      "douyin_daily_reply_limit": {
+        "description": "抖音评论每日回复上限（-1 为无上限，建议保持 3–5）",
+        "hint": "每天最多在抖音评论区公开发出多少条回复（默认 3 条，高风控建议保持 3~5 条；设为 0 表示暂停发评，设为 -1 表示无上限）。",
+        "type": "int",
+        "default": 3
+      },
+      "douyin_min_reply_interval_s": {
+        "description": "抖音评论两次回复最小间隔（秒）",
+        "hint": "相邻两条抖音公开评论回复之间的强制最短间隔秒数（默认 180 秒，范围 60~1800 秒，防止短时连发触发风控）。",
+        "type": "int",
+        "default": 180
       }
     }
   },

@@ -281,6 +281,9 @@ _CONFIG_NUMERIC_BOUNDS: dict[tuple[str, str], tuple[int | float | None, int | fl
     ("proactive", "watchlist_nudge_lead_hours"): (0, 720),
     ("proactive", "bili_comment_at_min_score"): (1.0, 10.0),
     ("role_gate", "min_promote_score"): (0.0, 10.0),
+    ("proactive", "owner_taste_bias_weight"): (0.0, 3.0),
+    ("comment_interact", "douyin_poll_interval_minutes"): (10, 240),
+    ("comment_interact", "douyin_min_reply_interval_s"): (60, 1800),
 }
 
 _UNLIMITED_CAP_KEYS: dict[tuple[str, str], tuple[int, int | None]] = {
@@ -300,6 +303,7 @@ _UNLIMITED_CAP_KEYS: dict[tuple[str, str], tuple[int, int | None]] = {
     ("extract", "max_note_images"): (1, None),
     ("comment_interact", "max_item_age_hours"): (1, 168),
     ("comment_interact", "web_search_daily_limit"): (0, None),
+    ("comment_interact", "douyin_daily_reply_limit"): (0, 50),
     ("browser", "max_runs_before_recycle"): (1, None),
 }
 
@@ -312,6 +316,62 @@ _ZERO_UNLIMITED_NORMALIZE_KEYS: frozenset[tuple[str, str]] = frozenset(
 
 
 _BILI_PURE_MID_RE = re.compile(r"^\d{1,20}$")
+_DOUYIN_ID_MAX_CHARS = 80
+_DOUYIN_ID_LIST_MAX = 50
+_DOUYIN_BINDING_MAX_CHARS = 400
+DOUYIN_REPLY_SCOPES: tuple[str, ...] = ("owner_only", "whitelist")
+COMMENT_RUN_PLATFORMS: tuple[str, ...] = ("bilibili", "douyin", "all")
+
+
+def _clean_douyin_identifier(raw: Any, *, full_key: str) -> str:
+    """Normalize a Douyin owner/whitelist identifier (numeric uid / 抖音号 / sec_uid / exact nickname)."""
+    if isinstance(raw, (bool, list, tuple, dict)):
+        raise ValueError(f"配置项 {full_key} 必须为文本")
+    text = "" if raw is None else " ".join(str(raw).split()).strip()
+    if not text:
+        return ""
+    if any(ch in text for ch in ("=", "|", "<", ">")):
+        raise ValueError(f"配置项 {full_key} 不能包含 = | < > 等特殊字符：{text[:40]}")
+    if len(text) > _DOUYIN_ID_MAX_CHARS:
+        raise ValueError(f"配置项 {full_key} 长度不能超过 {_DOUYIN_ID_MAX_CHARS} 个字符")
+    return text
+
+
+def _validate_douyin_binding_line(raw: Any, *, full_key: str) -> str:
+    """Validate `<douyin_id>=<companion_umo>|<label>|<douyin_name>|<note>` binding strings."""
+    if isinstance(raw, Mapping):
+        left = raw.get("douyin_id") or raw.get("uid") or raw.get("id") or ""
+        target = raw.get("companion_umo") or raw.get("companion_user_id") or raw.get("companion_target") or ""
+        segs = [
+            _clean_binding_seg(raw.get("user_label") or raw.get("label")),
+            _clean_binding_seg(raw.get("douyin_name")),
+            _clean_binding_seg(raw.get("note")),
+        ]
+    elif isinstance(raw, str):
+        line = raw.strip()
+        if not line:
+            return ""
+        pipe_idx = line.find("|")
+        head = line if pipe_idx < 0 else line[:pipe_idx]
+        tail = "" if pipe_idx < 0 else line[pipe_idx + 1 :]
+        if "=" not in head:
+            raise ValueError(f"抖音白名单绑定格式应为「抖音标识=陪伴对象」：{line[:60]}")
+        left, target = head.split("=", 1)
+        segs = [_clean_binding_seg(s) for s in (tail.split("|") if tail else [])][:3]
+    else:
+        raise ValueError(f"配置项 {full_key} 列表项必须为文本或绑定对象")
+    douyin_id = _clean_douyin_identifier(left, full_key=full_key)
+    target_clean = " ".join(str(target or "").split()).strip()
+    if not douyin_id:
+        raise ValueError(f"抖音白名单绑定缺少抖音标识：{str(raw)[:60]}")
+    if not target_clean or "|" in target_clean or "=" in target_clean:
+        raise ValueError(f"请为抖音标识 {douyin_id} 填写有效的陪伴私聊对象")
+    while segs and not segs[-1]:
+        segs.pop()
+    line_out = f"{douyin_id}={'|'.join([target_clean[:160], *segs])}"
+    if len(line_out) > _DOUYIN_BINDING_MAX_CHARS:
+        raise ValueError(f"配置项 {full_key} 单条绑定过长")
+    return line_out
 _BILI_SPACE_MID_RE = re.compile(r"space\.bilibili\.com/(\d{1,20})", re.IGNORECASE)
 _BILI_PREFIX_MID_RE = re.compile(r"(?:^|\b)(?:uid|mid)\s*[:=：]\s*(\d{1,20})\b", re.IGNORECASE)
 _BINDING_DELIM_RE = re.compile(r"[|=\r\n]+")
@@ -512,6 +572,47 @@ def _validate_config_value(
                 seen_mids.add(norm)
                 out_mids.append(norm)
         return out_mids
+
+    if (sec_name, key) == ("comment_interact", "douyin_owner_id"):
+        return _clean_douyin_identifier(value, full_key=full_key)
+
+    if (sec_name, key) == ("comment_interact", "douyin_reply_scope"):
+        if isinstance(value, (bool, list, tuple, dict)):
+            raise ValueError(f"配置项 {full_key} 必须为文本")
+        scope_val = "owner_only" if value is None else str(value).strip().lower()
+        if scope_val not in DOUYIN_REPLY_SCOPES:
+            raise ValueError(f"配置项 {full_key} 仅支持以下选项：{list(DOUYIN_REPLY_SCOPES)}")
+        return scope_val
+
+    if (sec_name, key) == ("comment_interact", "douyin_whitelist_ids"):
+        if not isinstance(value, (list, tuple)):
+            raise ValueError(f"配置项 {full_key} 必须为列表")
+        out_ids: list[str] = []
+        seen_ids: set[str] = set()
+        for item in value:
+            if item is None:
+                continue
+            cleaned_id = _clean_douyin_identifier(item, full_key=full_key)
+            if cleaned_id and cleaned_id not in seen_ids:
+                seen_ids.add(cleaned_id)
+                out_ids.append(cleaned_id)
+        if len(out_ids) > _DOUYIN_ID_LIST_MAX:
+            raise ValueError(f"配置项 {full_key} 最多支持 {_DOUYIN_ID_LIST_MAX} 个标识")
+        return out_ids
+
+    if (sec_name, key) == ("comment_interact", "douyin_whitelist_bindings"):
+        if not isinstance(value, (list, tuple)):
+            raise ValueError(f"配置项 {full_key} 必须为列表")
+        dedup_bind: dict[str, str] = {}
+        for item in value:
+            if item is None:
+                continue
+            line_ok = _validate_douyin_binding_line(item, full_key=full_key)
+            if line_ok:
+                dedup_bind[line_ok.split("=", 1)[0]] = line_ok
+        if len(dedup_bind) > _DOUYIN_ID_LIST_MAX:
+            raise ValueError(f"配置项 {full_key} 最多支持 {_DOUYIN_ID_LIST_MAX} 条绑定")
+        return list(dedup_bind.values())
 
     if vtype == "bool":
         if isinstance(value, bool):
@@ -1030,6 +1131,13 @@ class VideoWatchWebAPI:
             if callable(upd_ci):
                 try:
                     upd_ci(merged_after)
+                except Exception:
+                    pass
+            dy_ci_obj = getattr(self.plugin, "douyin_comment_interactor", None)
+            upd_dy = getattr(dy_ci_obj, "update_config", None) if dy_ci_obj is not None else None
+            if callable(upd_dy):
+                try:
+                    upd_dy(merged_after)
                 except Exception:
                     pass
         if "memory" in validated:
@@ -1672,6 +1780,41 @@ class VideoWatchWebAPI:
             "handle_at": bool(ci_cfg.get("handle_at", True)),
             "handle_reply": bool(ci_cfg.get("handle_reply", True)),
         }
+        dy_ci_today = 0
+        if store is not None and callable(getattr(store, "count_douyin_comment_replies_today", None)):
+            try:
+                dy_ci_today = _safe_int(await store.count_douyin_comment_replies_today(), 0, lo=0)
+            except Exception:
+                dy_ci_today = 0
+        dy_ci_obj = getattr(self.plugin, "douyin_comment_interactor", None)
+        dy_ci_live: dict[str, Any] = {}
+        if dy_ci_obj is not None and callable(getattr(dy_ci_obj, "status", None)):
+            try:
+                raw_dy_live = dy_ci_obj.status()
+                if inspect.isawaitable(raw_dy_live):
+                    raw_dy_live = await raw_dy_live
+                if isinstance(raw_dy_live, Mapping):
+                    dy_ci_live = dict(raw_dy_live)
+            except Exception:
+                dy_ci_live = {}
+        dy_scope_raw = str(ci_cfg.get("douyin_reply_scope", "owner_only") or "owner_only").strip().lower()
+        comment_interact_summary["douyin"] = {
+            "available": dy_ci_obj is not None,
+            "enabled": bool(ci_cfg.get("douyin_enabled", False) is True),
+            "running": bool(dy_ci_live.get("running", False)),
+            "reply_scope": dy_scope_raw if dy_scope_raw in DOUYIN_REPLY_SCOPES else "owner_only",
+            "owner_configured": bool(str(ci_cfg.get("douyin_owner_id", "") or "").strip()),
+            "poll_interval_minutes": _safe_int(ci_cfg.get("douyin_poll_interval_minutes", 20), 20, lo=10, hi=240),
+            "min_reply_interval_s": _safe_int(ci_cfg.get("douyin_min_reply_interval_s", 180), 180, lo=60, hi=1800),
+            "daily_reply_limit": _safe_int(ci_cfg.get("douyin_daily_reply_limit", 3), 3, lo=-1, hi=50),
+            "today_replies": dy_ci_today,
+        }
+        social_watch_summary = {
+            "exempt_social_watch_from_limit": bool(pro.get("exempt_social_watch_from_limit", True) is not False),
+            "owner_taste_bias_weight": _safe_float(
+                pro.get("owner_taste_bias_weight", 0.8), 0.8, lo=0.0, hi=3.0
+            ),
+        }
 
         active_provider_id = self._active_chat_provider_id()
         vision_provider_id = str(und.get("vision_provider_id") or "")
@@ -1810,6 +1953,7 @@ class VideoWatchWebAPI:
                 },
                 "role_gate": rg_status,
                 "comment_interact": comment_interact_summary,
+                "social_watch": social_watch_summary,
                 "model": {
                     "vision_provider_id": vision_provider_id,
                     "long_video_provider_id": str(und.get("long_video_provider_id") or "").strip(),
@@ -4350,6 +4494,8 @@ class VideoWatchWebAPI:
             except Exception:
                 recent_verifications = []
 
+        douyin_block = await self._build_douyin_comment_status(ci_cfg, limit=min(limit, 20))
+
         return _ok(
             {
                 "status": ci_status,
@@ -4364,27 +4510,73 @@ class VideoWatchWebAPI:
                 "bindings": bindings,
                 "companion_targets": companion_targets,
                 "resolved_default_provider": resolved_default_provider,
+                "douyin": douyin_block,
             }
         )
 
-    async def api_comment_interact_run(self) -> dict[str, Any]:
-        self._require_operator()
-        ensure = getattr(self.plugin, "_ensure_initialized", None)
-        if callable(ensure):
-            await ensure()
+    async def _build_douyin_comment_status(
+        self,
+        ci_cfg: Mapping[str, Any],
+        *,
+        limit: int = 20,
+    ) -> dict[str, Any]:
+        """Build the `douyin` sub-block for `GET /comment-interact/status` (Issue #22)."""
+        store = getattr(self.plugin, "store", None)
+        dy_interactor = getattr(self.plugin, "douyin_comment_interactor", None)
+        live: dict[str, Any] = {}
+        status_fn = getattr(dy_interactor, "status", None) if dy_interactor is not None else None
+        if callable(status_fn):
+            try:
+                raw_live = status_fn()
+                if inspect.isawaitable(raw_live):
+                    raw_live = await raw_live
+                if isinstance(raw_live, Mapping):
+                    live = dict(raw_live)
+            except Exception as exc:
+                logger.debug("[%s] douyin_comment_interactor.status failed: %s", PLUGIN_NAME, exc)
 
-        interactor = getattr(self.plugin, "comment_interactor", None)
-        if interactor is None or not callable(getattr(interactor, "run_once", None)):
-            return _err("B 站评论区 @ 互动模块尚未初始化", code="comment_interact_unavailable")
-
-        body = await self._read_json_body()
-        respect_role_gate = bool(body.get("respect_role_gate", True))
-        dry_run = bool(body.get("dry_run", False))
-
-        res = await interactor.run_once(
-            respect_role_gate=respect_role_gate,
-            dry_run=dry_run,
+        scope_raw = str(ci_cfg.get("douyin_reply_scope", "owner_only") or "owner_only").strip().lower()
+        reply_scope = scope_raw if scope_raw in DOUYIN_REPLY_SCOPES else "owner_only"
+        daily_limit = _safe_int(ci_cfg.get("douyin_daily_reply_limit", 3), 3, lo=-1, hi=50)
+        today_replies = 0
+        if store is not None and callable(getattr(store, "count_douyin_comment_replies_today", None)):
+            try:
+                today_replies = _safe_int(await store.count_douyin_comment_replies_today(), 0, lo=0)
+            except Exception:
+                today_replies = 0
+        recent: list[dict[str, Any]] = []
+        if store is not None and callable(getattr(store, "list_douyin_comment_interactions", None)):
+            try:
+                for row in await store.list_douyin_comment_interactions(limit=max(1, int(limit))):
+                    if isinstance(row, Mapping):
+                        recent.append(dict(row))
+            except Exception:
+                recent = []
+        quota_remaining = (
+            UNLIMITED_CAP
+            if is_unlimited_cap(daily_limit)
+            else max(0, daily_limit - today_replies)
         )
+        return {
+            "available": dy_interactor is not None,
+            "enabled": bool(ci_cfg.get("douyin_enabled", False) is True),
+            "running": bool(live.get("running", False)),
+            "reply_scope": reply_scope,
+            "owner_id": str(ci_cfg.get("douyin_owner_id", "") or "").strip(),
+            "whitelist_count": len([x for x in (ci_cfg.get("douyin_whitelist_ids") or []) if str(x).strip()]),
+            "binding_count": len([x for x in (ci_cfg.get("douyin_whitelist_bindings") or []) if str(x).strip()]),
+            "poll_interval_minutes": _safe_int(ci_cfg.get("douyin_poll_interval_minutes", 20), 20, lo=10, hi=240),
+            "min_reply_interval_s": _safe_int(ci_cfg.get("douyin_min_reply_interval_s", 180), 180, lo=60, hi=1800),
+            "daily_reply_limit": daily_limit,
+            "today_replies": today_replies,
+            "reply_quota_remaining": quota_remaining,
+            "last_run_at": live.get("last_run_at"),
+            "last_error": str(live.get("last_error", "") or ""),
+            "recent_interactions": recent,
+        }
+
+    @staticmethod
+    def _normalize_comment_run_payload(res: Any) -> dict[str, Any]:
         payload = dict(res) if isinstance(res, Mapping) else {"result": res}
         raw_items = payload.get("items")
         if isinstance(raw_items, list):
@@ -4400,5 +4592,77 @@ class VideoWatchWebAPI:
                 else:
                     normalized_items.append(it)
             payload["items"] = normalized_items
+        return payload
+
+    async def _run_douyin_comment_once(self, *, respect_role_gate: bool, dry_run: bool) -> dict[str, Any]:
+        dy_interactor = getattr(self.plugin, "douyin_comment_interactor", None)
+        run_fn = getattr(dy_interactor, "run_once", None) if dy_interactor is not None else None
+        if not callable(run_fn):
+            raise LookupError("抖音评论区 @ 互动模块尚未初始化")
+        try:
+            params = inspect.signature(run_fn).parameters
+        except (TypeError, ValueError):
+            params = {}
+        kwargs: dict[str, Any] = {"dry_run": dry_run}
+        if "respect_role_gate" in params or any(
+            p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+        ):
+            kwargs["respect_role_gate"] = respect_role_gate
+        res = run_fn(**kwargs)
+        if inspect.isawaitable(res):
+            res = await res
+        return self._normalize_comment_run_payload(res)
+
+    async def api_comment_interact_run(self) -> dict[str, Any]:
+        self._require_operator()
+        ensure = getattr(self.plugin, "_ensure_initialized", None)
+        if callable(ensure):
+            await ensure()
+
+        body = await self._read_json_body()
+        respect_role_gate = bool(body.get("respect_role_gate", True))
+        dry_run = bool(body.get("dry_run", False))
+        platform = str(body.get("platform") or "bilibili").strip().lower()
+        if platform not in COMMENT_RUN_PLATFORMS:
+            return _err(
+                f"platform 仅支持 {', '.join(COMMENT_RUN_PLATFORMS)}",
+                code="invalid_argument",
+            )
+
+        if platform == "douyin":
+            try:
+                dy_payload = await self._run_douyin_comment_once(
+                    respect_role_gate=respect_role_gate,
+                    dry_run=dry_run,
+                )
+            except LookupError as exc:
+                return _err(str(exc), code="douyin_comment_interact_unavailable")
+            dy_payload.setdefault("platform", "douyin")
+            dy_msg = (
+                "已完成一次抖音评论区巡检演练（未真实发送评论）"
+                if dry_run
+                else "已完成一次抖音评论区 @ 互动巡检"
+            )
+            return _ok(dy_payload, message=dy_msg)
+
+        interactor = getattr(self.plugin, "comment_interactor", None)
+        if interactor is None or not callable(getattr(interactor, "run_once", None)):
+            return _err("B 站评论区 @ 互动模块尚未初始化", code="comment_interact_unavailable")
+
+        res = await interactor.run_once(
+            respect_role_gate=respect_role_gate,
+            dry_run=dry_run,
+        )
+        payload = self._normalize_comment_run_payload(res)
+        if platform == "all":
+            try:
+                payload["douyin"] = await self._run_douyin_comment_once(
+                    respect_role_gate=respect_role_gate,
+                    dry_run=dry_run,
+                )
+            except LookupError as exc:
+                payload["douyin"] = {"status": "unavailable", "reason": str(exc)}
+            except Exception as exc:
+                payload["douyin"] = {"status": "error", "reason": f"{type(exc).__name__}: {exc}"}
         msg = "已完成一次评论区巡检演练（未真实发送评论）" if dry_run else "已完成一次 B 站评论区 @ 互动巡检"
         return _ok(payload, message=msg)

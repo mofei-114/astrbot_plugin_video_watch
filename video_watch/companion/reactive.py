@@ -62,6 +62,21 @@ from ..url_parser import (
 from astrbot.api import logger
 
 MAX_REFS_PER_TURN = 2
+QUOTA_EXEMPT_SOURCES: tuple[str, ...] = ("comment_context", "watchlist")
+
+
+def is_quota_exempt_source(source_channel: str | None) -> bool:
+    """Whether a watch source is exempt from `daily_watch_limit` (Issue #21).
+
+    Matches `comment_context`, `watchlist` and prefixed variants like `comment_context:owner`.
+    """
+    src = str(source_channel or "").strip().lower()
+    if not src:
+        return False
+    for base in QUOTA_EXEMPT_SOURCES:
+        if src == base or src.startswith(f"{base}:"):
+            return True
+    return False
 MAX_THUMB_CACHE_BYTES = 20 * 1024 * 1024  # 20 MB bounded LRU cache
 THUMB_MAX_EDGE = 512
 THUMB_JPEG_QUALITY = 78
@@ -214,6 +229,7 @@ class ReactiveConfig:
     embedding_provider_id: str = ""
     digest_refresh_ttl_hours: int | None = None
     taste_provider_id: str = ""
+    exempt_social_watch_from_limit: bool = True
 
     @property
     def cache_ttl_seconds(self) -> int:
@@ -228,6 +244,7 @@ class ReactiveConfig:
         und = cfg.get("understanding") if isinstance(cfg.get("understanding"), Mapping) else {}
         pol = cfg.get("policy") if isinstance(cfg.get("policy"), Mapping) else {}
         mem = cfg.get("memory") if isinstance(cfg.get("memory"), Mapping) else {}
+        pro = cfg.get("proactive") if isinstance(cfg.get("proactive"), Mapping) else {}
 
         def _b(d: Mapping[str, Any], key: str, default: bool) -> bool:
             val = d.get(key, default)
@@ -291,6 +308,7 @@ class ReactiveConfig:
             embedding_provider_id=str(mem.get("embedding_provider_id") or "").strip(),
             digest_refresh_ttl_hours=refresh_ttl_hours,
             taste_provider_id=str(und.get("taste_provider_id") or "").strip(),
+            exempt_social_watch_from_limit=_b(pro, "exempt_social_watch_from_limit", True),
         )
 
 
@@ -849,6 +867,19 @@ class VideoWatchService:
             or str(getattr(self.watch_config, "embedding_provider_id", "") or "").strip()
         )
 
+    def _should_bill_watch(self, source_channel: str, bill_to_watch_limit: bool | None) -> bool:
+        """Decide whether a fresh watch consumes the daily `watches` quota (Issue #21)."""
+        if bill_to_watch_limit is not None:
+            return bool(bill_to_watch_limit)
+        exempt_enabled = bool(
+            getattr(
+                self.reactive_config,
+                "exempt_social_watch_from_limit",
+                getattr(self.watch_config, "exempt_social_watch_from_limit", True),
+            )
+        )
+        return not (exempt_enabled and is_quota_exempt_source(source_channel))
+
     def _digest_refresh_ttl_seconds(self) -> int:
         rc_hours = getattr(self.reactive_config, "digest_refresh_ttl_hours", None)
         if rc_hours is not None:
@@ -1323,8 +1354,14 @@ class VideoWatchService:
         persona_taste_profile: str = "",
         taste_provider_id: str = "",
         umo: str = "",
+        bill_to_watch_limit: bool | None = None,
     ) -> WatchResult:
-        """Understand an already-fetched Douyin or Bilibili VideoMedia with SQLite caching."""
+        """Understand an already-fetched Douyin or Bilibili VideoMedia with SQLite caching.
+
+        Issue #21: `bill_to_watch_limit=False` (or `None` + `exempt_social_watch_from_limit` with a
+        `comment_context` / `watchlist` source) records the watch WITHOUT consuming the daily
+        `watches` quota while still accounting `tokens_est`.
+        """
         eff_depth: AnalysisDepth = (
             depth if depth in VALID_ANALYSIS_DEPTHS else self.watch_config.analysis_depth
         )
@@ -1415,7 +1452,8 @@ class VideoWatchService:
             await self._maybe_trigger_topic_digest()
 
         if not digest.is_pure_ad:
-            await self.store.increment_usage(watches=1, tokens_est=digest.tokens_est)
+            watches_inc = 1 if self._should_bill_watch(source_channel, bill_to_watch_limit) else 0
+            await self.store.increment_usage(watches=watches_inc, tokens_est=digest.tokens_est)
 
         return WatchResult(
             digest=digest,
@@ -1702,6 +1740,7 @@ class VideoWatchService:
         persona_taste_profile: str = "",
         taste_provider_id: str = "",
         umo: str = "",
+        bill_to_watch_limit: bool | None = None,
     ) -> WatchResult:
         """Resolve any Douyin or Bilibili URL / share text / BV / av / aweme_id and watch it."""
         resolved = await self._parse_and_resolve_ref(ref_or_text, source_channel=source_channel)
@@ -1753,6 +1792,7 @@ class VideoWatchService:
                 persona_taste_profile=persona_taste_profile,
                 taste_provider_id=taste_provider_id,
                 umo=umo,
+                bill_to_watch_limit=bill_to_watch_limit,
             )
             result.ref = resolved
             return result

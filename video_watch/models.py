@@ -1088,6 +1088,9 @@ class WatchConfig:
     multi_share_gap_max_s: int = 360
     pick_provider_id: str = ""
     share_copy_provider_id: str = ""
+    # Issue #21: comment-@ / watchlist quota exemption & low-weight owner-taste triage bias
+    exempt_social_watch_from_limit: bool = True
+    owner_taste_bias_weight: float = 0.8
     role_gate_mode: str = "auto"
     record_watch_to_companion: bool = True
     daily_activity_cap: int = 2
@@ -1248,6 +1251,8 @@ class WatchConfig:
             ("watchlist_soft_demote_expired", "watchlist_soft_demote_expired"),
             ("pick_provider_id", "pick_provider_id"),
             ("share_copy_provider_id", "share_copy_provider_id"),
+            ("exempt_social_watch_from_limit", "exempt_social_watch_from_limit"),
+            ("owner_taste_bias_weight", "owner_taste_bias_weight"),
         ):
             if src_k in proactive and dst_k not in flat:
                 flat[dst_k] = proactive[src_k]
@@ -1687,6 +1692,14 @@ class WatchConfig:
                 cfg.get("share_copy_provider_id", defaults.share_copy_provider_id)
                 or ""
             ).strip(),
+            exempt_social_watch_from_limit=_safe_bool(
+                cfg.get("exempt_social_watch_from_limit"),
+                defaults.exempt_social_watch_from_limit,
+            ),
+            owner_taste_bias_weight=_clamp_owner_taste_bias_weight(
+                cfg.get("owner_taste_bias_weight"),
+                defaults.owner_taste_bias_weight,
+            ),
             role_gate_mode=str(
                 cfg.get("role_gate_mode", defaults.role_gate_mode) or defaults.role_gate_mode
             ).strip(),
@@ -1821,6 +1834,14 @@ def _safe_bool(value: Any, default: bool = False) -> bool:
     if text in ("0", "false", "no", "off"):
         return False
     return default
+
+
+def _clamp_owner_taste_bias_weight(value: Any, default: float = 0.8) -> float:
+    """Clamp the Issue #21 owner-taste triage bias weight into `0.0..3.0` (NaN -> default)."""
+    val = _safe_float(value, default)
+    if val != val or math.isinf(val):
+        val = default
+    return round(max(0.0, min(3.0, val)), 3)
 
 
 def _safe_str_list(value: Any) -> list[str]:

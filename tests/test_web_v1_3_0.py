@@ -1253,8 +1253,8 @@ def test_v1_3_3_settings_6_scoped_pages_compact_picker_and_non_streaming_contrac
     all_dups = {k: c for k, c in Counter(all_keys).items() if c > 1}
     assert dups == {}, f"Duplicate data-cfg inside #settings-form: {dups}"
     assert all_dups == {}, f"Duplicate data-cfg across index.html: {all_dups}"
-    assert len(form_keys) == 118
-    assert len(all_keys) == 119
+    assert len(form_keys) == 128
+    assert len(all_keys) == 129
 
     # 2b. Verify ALL 9 model controls live in dedicated `models` sub-page, and other sub-pages stay clean
     m_models = re.search(r'<div id="settings-page-models"[\s\S]*?(?=<div id="settings-page-general-basic")', form_html)
@@ -1375,9 +1375,21 @@ def test_v1_3_3_settings_6_scoped_pages_compact_picker_and_non_streaming_contrac
         'id="qr-import-file"',
         'id="qr-bili-refresh-input"',
         'data-cfg="proactive.bili_following_only"',
+        'data-cfg="proactive.exempt_social_watch_from_limit"',
+        'data-cfg="proactive.owner_taste_bias_weight"',
         'data-cfg="comment_interact.web_search_enabled"',
         'data-cfg="comment_interact.web_search_daily_limit"',
         'data-cfg="comment_interact.web_search_timeout_s"',
+        'data-cfg="comment_interact.douyin_enabled"',
+        'data-cfg="comment_interact.douyin_poll_interval_minutes"',
+        'data-cfg="comment_interact.douyin_reply_scope"',
+        'data-cfg="comment_interact.douyin_owner_id"',
+        'data-cfg="comment_interact.douyin_whitelist_ids"',
+        'data-cfg="comment_interact.douyin_whitelist_bindings"',
+        'data-cfg="comment_interact.douyin_daily_reply_limit"',
+        'data-cfg="comment_interact.douyin_min_reply_interval_s"',
+        'id="ci-douyin-bar"',
+        'id="btn-ci-dy-run"',
         '<option value="auto">自动检测（Edge → Chrome → 内置 Chromium）</option>',
         'class="input-unit"',
         'class="hint-line hint-on"',
@@ -1415,6 +1427,8 @@ def test_v1_3_3_settings_6_scoped_pages_compact_picker_and_non_streaming_contrac
         '"auth/bilibili/cookie"',
         '"auth/qr/push-qq"',
         "resolveAudioStatusBadge",
+        "renderCommentInteractDouyinStatus",
+        "handleRunDouyinCommentInteract",
         "未直听音频 · STT 已转写",
         "未听到音频 · STT 无口播",
     ):
@@ -1434,6 +1448,7 @@ def test_v1_3_3_settings_6_scoped_pages_compact_picker_and_non_streaming_contrac
         "extract.max_duration_s",
         "browser.max_runs_before_recycle",
         "comment_interact.web_search_daily_limit",
+        "comment_interact.douyin_daily_reply_limit",
     )
     for cap_key in unlimited_cfg_keys:
         assert re.search(

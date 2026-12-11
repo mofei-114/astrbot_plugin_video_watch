@@ -200,6 +200,94 @@ def _digest_platform(digest: Any) -> str:
     return "bilibili" if raw in BILIBILI_PLATFORM_NAMES else "douyin"
 
 
+# ---------------------------------------------------------------------------
+# Issue #23: third-party watch-record boundary (W2 / W3 never carry plot summaries)
+# ---------------------------------------------------------------------------
+
+WATCH_BOUNDARY_MARKER_W3 = "[第三方视频观看记录，非亲身经历]"
+WATCH_BOUNDARY_MARKER_W2 = "[第三方视频观看记录，非角色亲身经历]"
+WATCH_EXPERIENCE_BOUNDARY = "third_party_video_not_self_experience"
+OWNER_RECOMMENDED_SOURCES: frozenset[str] = frozenset({"watchlist", "comment_context:owner"})
+MAX_W3_CHECKPOINT_CHARS = 400
+
+
+def is_owner_recommended_source(source_tag: str | None) -> bool:
+    """Whether a watch source tag denotes an owner (主人) recommended video (Issue #21)."""
+    return str(source_tag or "").strip().lower() in OWNER_RECOMMENDED_SOURCES
+
+
+def watch_source_label(source_tag: str | None, *, owner_recommended: bool = False) -> str:
+    """Human-readable Chinese source label for a watch record (no IDs, no plot details)."""
+    tag = str(source_tag or "").strip().lower()
+    if tag == "watchlist":
+        return "主人推荐（待看清单）"
+    if tag.startswith("comment_context"):
+        if tag == "comment_context:owner" or owner_recommended:
+            return "主人推荐（评论区@）"
+        return "评论区@互动"
+    if owner_recommended:
+        return "主人推荐"
+    if tag == "reactive":
+        return "对方分享的视频"
+    if tag == "bili_fav":
+        return "收藏夹"
+    return "自己刷到"
+
+
+def build_watch_w3_checkpoint(
+    *,
+    platform_cn: str,
+    headline: str,
+    author: str = "",
+    source_label: str = "",
+    tags: list[str] | tuple[str, ...] = (),
+    canonical_url: str = "",
+    max_chars: int = MAX_W3_CHECKPOINT_CHARS,
+) -> str:
+    """Build the W3 RoleActivity checkpoint with ONLY objective metadata (Issue #23).
+
+    Never includes the video's plot summary / storyline / taste narrative.
+    """
+    parts: list[str] = [f"平台：{platform_cn}", f"标题：《{headline}》"]
+    if author:
+        parts.append(f"作者：{author}")
+    if source_label:
+        parts.append(f"来源：{source_label}")
+    clean_tags = [str(t).strip() for t in tags if str(t or "").strip()][:5]
+    if clean_tags:
+        parts.append("标签：" + "、".join(clean_tags))
+    if canonical_url:
+        parts.append(f"链接：{canonical_url}")
+    text = f"{WATCH_BOUNDARY_MARKER_W3} " + "；".join(parts)
+    return text[: max(60, int(max_chars))]
+
+
+def build_watch_w2_content(
+    *,
+    description: str,
+    platform_cn: str,
+    headline: str,
+    author: str = "",
+    source_label: str = "",
+    taste_reason: str = "",
+    max_chars: int = 1000,
+) -> str:
+    """Build W2 memory content prefixed by an explicit third-party boundary (Issue #23).
+
+    Carries only platform / title / author / source plus an optional short viewer-side
+    impression; NEVER the third-party plot summary.
+    """
+    detail: list[str] = [f"平台：{platform_cn}", f"标题：《{headline}》"]
+    if author:
+        detail.append(f"作者：{author}")
+    if source_label:
+        detail.append(f"来源：{source_label}")
+    if taste_reason:
+        detail.append(f"观感：{taste_reason[:80]}")
+    text = f"{WATCH_BOUNDARY_MARKER_W2} {description}。" + "；".join(detail)
+    return text[: max(80, int(max_chars))]
+
+
 def _digest_media_id(digest: Any) -> str:
     return str(getattr(digest, "media_id", "") or getattr(digest, "aweme_id", "") or "").strip()
 
@@ -4410,8 +4498,15 @@ class CompanionBridge:
         soft_score_gate: bool | None = None,
         hysteresis_ratio: float = 0.2,
         store: Any = None,
+        source_tag: str | None = None,
+        owner_recommended: bool = False,
     ) -> dict[str, Any]:
         """Record a watched video into private_companion via W2 (MemoryPushPort) + W3 (RoleActivity work=None).
+
+        Issue #23: W3 checkpoint and W2 content carry ONLY objective metadata (platform / title /
+        author / source label / tags / link) behind an explicit third-party boundary marker, and
+        NEVER the video's plot summary, so private_companion memory never mistakes a watched
+        video's storyline for the character's own lived experience.
 
         Fail-open always: errors never disrupt video browsing or sharing.
         - Enforces Promotion Gate (`should_promote_to_companion_life`) before writing W2/W3.
@@ -4506,23 +4601,55 @@ class CompanionBridge:
         media_key = f"{platform}:{media_id}" if media_id else f"{platform}:unknown"
         author = " ".join(str(getattr(digest, "author_name", "") or "").split())[:60]
         title = " ".join(str(getattr(digest, "title_or_desc", "") or "").split())[:90]
-        summary = " ".join(str(getattr(digest, "summary", "") or "").split())[:260]
         taste_reason = " ".join(str(getattr(digest, "taste_reason", "") or "").split())[:120]
         canonical_url = _digest_canonical_url(digest)
+        eff_source_tag = (
+            str(source_tag or "").strip()
+            or str(getattr(digest, "source_tag", "") or "").strip()
+            or str(getattr(digest, "source_channel", "") or "").strip()
+        )[:80]
+        is_owner_recommended = bool(owner_recommended) or is_owner_recommended_source(eff_source_tag)
+        source_label = watch_source_label(eff_source_tag, owner_recommended=is_owner_recommended)
+        raw_tags = getattr(digest, "tags", None) or ()
+        tag_list = [
+            " ".join(str(t).split()).lstrip("#")[:20]
+            for t in (raw_tags if isinstance(raw_tags, (list, tuple)) else ())
+            if str(t or "").strip()
+        ][:5]
 
         mode_label = "自己随手刷了" if silent else "刷到并分享了"
-        headline = title or summary[:40] or f"一条{platform_cn}视频"
+        # Issue #23: never fall back to the plot summary for the headline
+        headline = title or (f"{author}的{platform_cn}视频" if author else f"一条{platform_cn}视频")
         description = f"{mode_label}一条{platform_cn}视频：{headline}"[:160]
-        checkpoint_parts = []
-        if author:
-            checkpoint_parts.append(f"作者：{author}")
-        if summary:
-            checkpoint_parts.append(f"内容：{summary}")
-        if taste_reason:
-            checkpoint_parts.append(f"观感原因：{taste_reason}")
-        if canonical_url:
-            checkpoint_parts.append(f"链接：{canonical_url}")
-        checkpoint = "；".join(checkpoint_parts)[:800] or description
+        checkpoint = build_watch_w3_checkpoint(
+            platform_cn=platform_cn,
+            headline=headline,
+            author=author,
+            source_label=source_label,
+            tags=tag_list,
+            canonical_url=canonical_url,
+        )
+        w2_content = build_watch_w2_content(
+            description=description,
+            platform_cn=platform_cn,
+            headline=headline,
+            author=author,
+            source_label=source_label,
+            taste_reason=taste_reason,
+        )
+        boundary_meta: list[tuple[str, object]] = [
+            ("source", "watched"),
+            ("detail_level", "title_only"),
+            ("experience_boundary", WATCH_EXPERIENCE_BOUNDARY),
+            ("source_tag", eff_source_tag),
+        ]
+        if is_owner_recommended:
+            boundary_meta.append(("owner_recommended", True))
+        boundary_tags: tuple[str, ...] = ("third_party_watched",) + (
+            ("owner_recommended",) if is_owner_recommended else ()
+        )
+        result["source_tag"] = eff_source_tag
+        result["owner_recommended"] = is_owner_recommended
         w2_importance = 0.22 if is_soft_promoted else (0.38 if silent else 0.44)
         result["w2_importance"] = w2_importance
 
@@ -4550,12 +4677,14 @@ class CompanionBridge:
                 fb_meta["taste_reason"] = taste_reason
             if author:
                 fb_meta["author"] = author
+            for b_key, b_val in boundary_meta:
+                fb_meta[b_key] = b_val
             pushed, mem_id, fb_status = await self._fallback_record_to_memory_companion(
-                content=f"{description}。{checkpoint}",
+                content=w2_content,
                 external_event_id=ext_id,
                 activity_id=fb_activity_id,
                 platform=platform,
-                tags=["video_watch", platform, "persona_life"],
+                tags=["video_watch", platform, "persona_life", *boundary_tags],
                 importance=w2_importance,
                 metadata=fb_meta,
                 cap=cap,
@@ -4647,6 +4776,7 @@ class CompanionBridge:
                         meta_items.append(("author", author))
                     if role_anchor:
                         meta_items.append(("role_id", role_anchor))
+                    meta_items.extend(boundary_meta)
 
                     exec_mod = self._import_v2_module(api, "execution.models")
                     task_ctx_cls = getattr(exec_mod, "TaskContext", None) if exec_mod is not None else None
@@ -4655,7 +4785,7 @@ class CompanionBridge:
                         if (task_ctx_cls is None or isinstance(target_ctx, task_ctx_cls))
                         else None
                     )
-                    mem_content = f"{description}。{checkpoint}"[:1000]
+                    mem_content = w2_content[:1000]
                     record = record_cls(
                         memory_id=id_fn(kind_life, "video_watch", role_anchor, media_key),
                         content=mem_content,
@@ -4664,7 +4794,7 @@ class CompanionBridge:
                         session_id="private_companion_v2:video_watch",
                         platform=plat_name,
                         occurred_at=at.isoformat(timespec="seconds"),
-                        tags=("video_watch", platform, "persona_life"),
+                        tags=("video_watch", platform, "persona_life", *boundary_tags),
                         metadata=tuple(meta_items),
                         confidence=0.85,
                         importance=w2_importance,
@@ -4807,10 +4937,13 @@ class CompanionBridge:
         umo: str = "",
         bound_user_label: str = "",
     ) -> dict[str, Any]:
-        """Fail-open W2/W3 write-back recording a notable Bilibili comment @/reply interaction.
+        """Fail-open W2/W3 write-back recording a notable Bilibili or Douyin comment @/reply interaction.
 
         When `umo` or `bound_user_label` identifies a paired private companion user, writes W2
         under `scope="private"` + `session_id=resolved_umo` instead of `unknown/bot_self`.
+        Issue #22: auto-detects `item.platform == "douyin"` (`DouyinCommentInboxItem`) and switches
+        to Douyin labels, event types and an isolated idempotency key namespace (Bilibili items keep
+        their exact legacy ids/keys for full backward compatibility).
         """
         result: dict[str, Any] = {
             "ok": False,
@@ -4828,14 +4961,31 @@ class CompanionBridge:
             result["w3_status"] = "cap_disabled"
             return result
 
-        rpid = str(getattr(item, "rpid", "") or "")
+        is_douyin = str(getattr(item, "platform", "bilibili") or "bilibili").strip().lower() == "douyin"
+        comment_platform = "douyin" if is_douyin else "bilibili"
+        plat_cn = "抖音" if is_douyin else "B站"
+        event_type = "douyin_comment_reply" if is_douyin else "bili_comment_reply"
+        action_label = "抖音评论互动" if is_douyin else "B站评论互动"
+        id_ns = "douyin_comment" if is_douyin else "bili_comment"
+        if is_douyin:
+            rpid = str(
+                getattr(item, "cid", "") or getattr(item, "item_key", "") or getattr(item, "notice_id", "") or ""
+            ).strip()
+            act_key = f"douyin:{rpid}"
+        else:
+            rpid = str(getattr(item, "rpid", "") or "")
+            act_key = rpid
         feed_kind = str(getattr(item, "feed_kind", "at") or "at")
         sender_name = " ".join(str(getattr(item, "sender_name", "") or "网友").split())[:40]
-        title = " ".join(str(getattr(item, "title", "") or "").split())[:80]
+        title = " ".join(
+            str(getattr(item, "title", "") or getattr(item, "aweme_title", "") or "").split()
+        )[:80]
         incoming = " ".join(str(getattr(item, "content", "") or "").split())[:180]
         reply_clean = " ".join(str(reply_text or "").split())[:180]
         action_word = "@了自己" if feed_kind == "at" else "回复了自己"
-        where = f"《{title}》评论区" if title else "B站评论区"
+        where = f"《{title}》{plat_cn}评论区" if (title and is_douyin) else (
+            f"《{title}》评论区" if title else f"{plat_cn}评论区"
+        )
         description = f"在{where}回复了{sender_name}的互动"[:160]
         checkpoint = f"{sender_name}在{where}{action_word}：“{incoming}”，我回复了：“{reply_clean}”"[:800]
 
@@ -4857,18 +5007,18 @@ class CompanionBridge:
         )
         if api is None or resolved is None:
             fallback_at = _ensure_utc(now) if isinstance(now, datetime) else datetime.now(timezone.utc)
-            ext_id = f"video_watch:bili_comment:{rpid or 'unknown'}"
-            fb_activity_id = f"video-comment-{_sha256_hex(f'standalone:{rpid}')[:24]}"
+            ext_id = f"video_watch:{id_ns}:{rpid or 'unknown'}"
+            fb_activity_id = f"video-comment-{_sha256_hex(f'standalone:{act_key}')[:24]}"
             pushed, mem_id, fb_status = await self._fallback_record_to_memory_companion(
                 content=f"{description}。{checkpoint}",
                 external_event_id=ext_id,
                 activity_id=fb_activity_id,
-                platform="bilibili",
-                tags=["video_watch", "bilibili", "comment_interact", "persona_life"],
+                platform=comment_platform,
+                tags=["video_watch", comment_platform, "comment_interact", "persona_life"],
                 importance=0.40,
                 metadata={
-                    "event_type": "bili_comment_reply",
-                    "action_label": "B站评论互动",
+                    "event_type": event_type,
+                    "action_label": action_label,
                     "rpid": rpid,
                     "feed_kind": feed_kind,
                 },
@@ -4912,7 +5062,7 @@ class CompanionBridge:
         role_obj_pre = getattr(getattr(target_ctx, "role_binding", None), "role", None)
         role_id_pre = str(getattr(role_obj_pre, "subject_id", "") or "")
         ctx_key_pre = str(getattr(target_ctx, "key", "") or role_id_pre or "default")
-        activity_id = f"video-comment-{_sha256_hex(f'{ctx_key_pre}:{rpid}')[:24]}"
+        activity_id = f"video-comment-{_sha256_hex(f'{ctx_key_pre}:{act_key}')[:24]}"
         result["w3_activity_id"] = activity_id
 
         # Unified W2 + W3 daily cap & idempotency check BEFORE pushing W2 or W3
@@ -4931,7 +5081,7 @@ class CompanionBridge:
             return result
 
         actor_label = (
-            f"{cleaned_label}（B站：{sender_name}）"
+            f"{cleaned_label}（{plat_cn}：{sender_name}）"
             if cleaned_label and cleaned_label != sender_name
             else (cleaned_label or sender_name)
         )
@@ -4973,25 +5123,27 @@ class CompanionBridge:
                         else None
                     )
                     meta_items: list[tuple[str, object]] = [
-                        ("event_type", "bili_comment_reply"),
-                        ("action_label", "B站评论互动"),
+                        ("event_type", event_type),
+                        ("action_label", action_label),
                         ("rpid", rpid),
                         ("feed_kind", feed_kind),
                     ]
+                    if is_douyin:
+                        meta_items.append(("comment_platform", "douyin"))
                     if cleaned_label:
                         meta_items.append(("bound_user_label", cleaned_label))
                     if w2_scope == "private" and resolved_umo:
                         meta_items.append(("companion_umo", resolved_umo))
 
                     record = record_cls(
-                        memory_id=id_fn(record_kind, "bili_comment", role_anchor, rpid or "unknown"),
+                        memory_id=id_fn(record_kind, id_ns, role_anchor, rpid or "unknown"),
                         content=f"{description}。{checkpoint}"[:1000],
                         kind=record_kind,
                         scope=w2_scope,
                         session_id=w2_session_id,
                         platform=plat_name,
                         occurred_at=at.isoformat(timespec="seconds"),
-                        tags=("video_watch", "bilibili", "comment_interact", "persona_life"),
+                        tags=("video_watch", comment_platform, "comment_interact", "persona_life"),
                         metadata=tuple(meta_items),
                         confidence=0.85,
                         importance=0.45 if w2_scope == "private" else 0.40,
@@ -5028,7 +5180,7 @@ class CompanionBridge:
                     day_start_utc = datetime(
                         local_day.year, local_day.month, local_day.day, tzinfo=zone
                     ).astimezone(timezone.utc)
-                    activity_id = f"video-comment-{_sha256_hex(f'{ctx_key}:{rpid}')[:24]}"
+                    activity_id = f"video-comment-{_sha256_hex(f'{ctx_key}:{act_key}')[:24]}"
                     result["w3_activity_id"] = activity_id
 
                     def _write_w3_comment() -> str:

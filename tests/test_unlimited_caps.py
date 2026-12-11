@@ -68,10 +68,11 @@ def test_unlimited_cap_helpers_and_schema_hints() -> None:
     assert format_cap_display(0) == "0"
     assert format_cap_display(20) == "20"
 
-    # Verify all 17 hard-cap keys in _conf_schema.json mention `-1` and keep options/labels parity
+    # Verify all 18 hard-cap keys in _conf_schema.json mention `-1` and keep options/labels parity
     schema_path = Path(__file__).resolve().parent.parent / "_conf_schema.json"
     schema = json.loads(schema_path.read_text(encoding="utf-8"))
-    assert len(_UNLIMITED_CAP_KEYS) == 17
+    assert len(_UNLIMITED_CAP_KEYS) == 18
+    assert ("comment_interact", "douyin_daily_reply_limit") in _UNLIMITED_CAP_KEYS
     for sec, key in _UNLIMITED_CAP_KEYS:
         item = schema[sec]["items"][key]
         assert "-1" in str(item.get("hint") or ""), f"{sec}.{key} hint missing -1 guidance"
@@ -640,8 +641,21 @@ async def test_web_api_unlimited_caps_validation_status_and_routes(tmp_path: Pat
         saved_cfg = save_res["data"]["config"]
         for sec, key in _UNLIMITED_CAP_KEYS:
             assert saved_cfg[sec][key] == -1
+        assert saved_cfg["comment_interact"]["douyin_daily_reply_limit"] == -1
         assert saved_cfg["proactive"]["watchlist_ttl_hours"] == 0
         assert saved_cfg["proactive"]["watchlist_nudge_lead_hours"] == 0
+
+        # 1b. Douyin comment daily_reply_limit also accepts 0 (pause) and rejects >50 or <-1
+        req_holder["req"] = _FakeReq(username="admin", body={"comment_interact": {"douyin_daily_reply_limit": 0}})
+        zero_dy = await api.api_save_config()
+        assert zero_dy["status"] == "ok"
+        assert zero_dy["data"]["config"]["comment_interact"]["douyin_daily_reply_limit"] == 0
+        req_holder["req"] = _FakeReq(username="admin", body={"comment_interact": {"douyin_daily_reply_limit": 51}})
+        with pytest.raises(ValueError):
+            await api.api_save_config()
+        req_holder["req"] = _FakeReq(username="admin", body={"comment_interact": {"douyin_daily_reply_limit": -1}})
+        restore_dy = await api.api_save_config()
+        assert restore_dy["data"]["config"]["comment_interact"]["douyin_daily_reply_limit"] == -1
 
         # 2. Reject < -1 with clear Chinese error
         req_holder["req"] = _FakeReq(username="admin", body={"proactive": {"daily_watch_limit": -2}})
@@ -706,6 +720,8 @@ async def test_main_proxy_update_recycles_browser_debounced_headers_and_status_d
     plugin.reactive = None
     plugin.proactive = None
     plugin.comment_interactor = None
+    plugin.douyin_comment_client = None
+    plugin.douyin_comment_interactor = None
 
     events: list[str] = []
 

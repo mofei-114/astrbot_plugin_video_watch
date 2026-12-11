@@ -48,7 +48,51 @@ SELF_BROWSED_SOURCE_PREFIXES: tuple[str, ...] = (
     "proactive",
 )
 EXEMPT_SKIP_SOURCES: frozenset[str] = frozenset(
-    ("watchlist", "reactive", "frequent_up", "manual", "web_sandbox")
+    (
+        "watchlist",
+        "reactive",
+        "frequent_up",
+        "manual",
+        "web_sandbox",
+        "bili_fav",
+        "comment_context",
+        "comment_context:owner",
+        "comment_context:public",
+    )
+)
+# Owner-recommended taste signal sources (Issue #21). Public comment @ never biases picks.
+OWNER_RECOMMENDED_SOURCES: tuple[str, ...] = (
+    "watchlist",
+    "comment_context",
+    "comment_context:owner",
+)
+# 24h dedup window for social `comment_context*` taste rows (Issue #21).
+COMMENT_CONTEXT_TASTE_DEDUP_S: float = 86_400.0
+_OWNER_KEYWORD_LIMIT = 30
+_OWNER_KEYWORD_SPLIT_RE = re.compile(r"[\s,，。.!！?？:：;；、|/\\()（）\[\]【】《》<>\"'“”‘’#@~\-_+=*&^%$]+")
+_OWNER_KEYWORD_STOPWORDS = frozenset(
+    {
+        "视频",
+        "合集",
+        "一个",
+        "这个",
+        "那个",
+        "我们",
+        "你们",
+        "他们",
+        "什么",
+        "怎么",
+        "就是",
+        "真的",
+        "最新",
+        "第一",
+        "分享",
+        "今天",
+        "the",
+        "and",
+        "for",
+        "with",
+    }
 )
 
 _NORM_SPACE_RE = re.compile(r"\s+")
@@ -282,6 +326,29 @@ CREATE TABLE IF NOT EXISTS comment_verifications (
 );
 CREATE INDEX IF NOT EXISTS idx_comment_verifications_created
     ON comment_verifications (created_at DESC);
+
+CREATE TABLE IF NOT EXISTS douyin_replied_comments (
+    cid TEXT PRIMARY KEY,
+    notice_id TEXT NOT NULL DEFAULT '',
+    feed_kind TEXT NOT NULL DEFAULT 'at',
+    aweme_id TEXT NOT NULL DEFAULT '',
+    root_cid TEXT NOT NULL DEFAULT '',
+    sender_uid TEXT NOT NULL DEFAULT '',
+    sender_sec_uid TEXT NOT NULL DEFAULT '',
+    sender_name TEXT NOT NULL DEFAULT '',
+    incoming_text TEXT NOT NULL DEFAULT '',
+    reply_text TEXT NOT NULL DEFAULT '',
+    decision TEXT NOT NULL DEFAULT 'reply',
+    reason TEXT NOT NULL DEFAULT '',
+    companion_umo TEXT NOT NULL DEFAULT '',
+    bound_user_label TEXT NOT NULL DEFAULT '',
+    provider_used TEXT NOT NULL DEFAULT '',
+    created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_douyin_replied_comments_created_at
+    ON douyin_replied_comments (created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_douyin_replied_comments_decision_created
+    ON douyin_replied_comments (decision, created_at DESC);
 """
 
 _POST_MIGRATION_INDEX_SQL = """
@@ -584,6 +651,27 @@ def _extract_digest_fields_for_fts(
     )
     search_tokens = _build_fts_search_tokens(full_blob)
     return eff_title, combined_summary, tags_text, comments_text, search_tokens
+
+
+def _extract_owner_keywords(title: str) -> list[str]:
+    """Lightweight denoised keyword split for owner-recommended titles (Issue #21)."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in _OWNER_KEYWORD_SPLIT_RE.split(str(title or "")):
+        tok = raw.strip().lower()
+        if not tok or tok in seen or tok in _OWNER_KEYWORD_STOPWORDS:
+            continue
+        if tok.isdigit():
+            continue
+        is_cjk = bool(_CJK_SPLIT_RE.fullmatch(tok))
+        if is_cjk:
+            if len(tok) < 2 or len(tok) > 12:
+                continue
+        elif len(tok) < 3 or len(tok) > 24:
+            continue
+        seen.add(tok)
+        out.append(tok)
+    return out
 
 
 def _is_self_browsed_source(source_tag: str) -> bool:
@@ -2650,9 +2738,24 @@ class WatchStore:
                 clamped_score = None
         cleaned_reason = " ".join(str(taste_reason or "").split()).strip()[:120]
         norm_affinity = normalize_persona_affinity(persona_affinity)
+        cleaned_source = str(source_tag or "").strip()[:80]
 
         async with self._lock:
             conn = self._require_conn()
+            if cleaned_source.lower().startswith("comment_context"):
+                # Issue #21: social comment-context watches must not spam taste rows within 24h.
+                async with conn.execute(
+                    """
+                    SELECT id FROM watch_taste
+                    WHERE media_key = ? AND source_tag = ? AND watched_at >= ?
+                    ORDER BY watched_at DESC
+                    LIMIT 1
+                    """,
+                    (mkey, cleaned_source, ts - COMMENT_CONTEXT_TASTE_DEDUP_S),
+                ) as cur:
+                    dup_row = await cur.fetchone()
+                if dup_row is not None:
+                    return int(dup_row["id"] or 0)
             async with conn.execute(
                 """
                 INSERT INTO watch_taste (
@@ -2668,7 +2771,7 @@ class WatchStore:
                     str(up_name or "").strip()[:120],
                     str(title or "").strip()[:200],
                     clamped_score,
-                    str(source_tag or "").strip()[:80],
+                    cleaned_source,
                     cleaned_reason,
                     norm_affinity,
                     ts,
@@ -2677,6 +2780,83 @@ class WatchStore:
                 _lastrowid = int(cur.lastrowid or 0)
             await conn.commit()
             return int(_lastrowid or 0)
+
+    async def get_owner_recommended_signals(self, days: int = 30) -> dict[str, Any]:
+        """Aggregate owner-recommended (watchlist / owner comment @) taste signals for low-weight pick bias.
+
+        Rows the role explicitly disliked (`persona_affinity='dislike'`) or scored `<= 4.0` are excluded,
+        and public comment @ (`comment_context:public`) never contributes.
+        """
+        try:
+            span_days = max(1, int(days))
+        except (TypeError, ValueError):
+            span_days = 30
+        cutoff = self._clock() - span_days * 86_400.0
+        placeholders = ",".join("?" for _ in OWNER_RECOMMENDED_SOURCES)
+        async with self._lock:
+            conn = self._require_conn()
+            async with conn.execute(
+                f"""
+                SELECT media_key, platform, tname, up_mid, up_name, title,
+                       self_score, source_tag, persona_affinity, watched_at
+                FROM watch_taste
+                WHERE watched_at >= ?
+                  AND source_tag IN ({placeholders})
+                ORDER BY watched_at DESC
+                """,
+                (cutoff, *OWNER_RECOMMENDED_SOURCES),
+            ) as cur:
+                rows = await cur.fetchall()
+
+        owner_ups: set[str] = set()
+        owner_up_mids: set[str] = set()
+        owner_zones: set[str] = set()
+        owner_keywords: set[str] = set()
+        recent_titles: list[str] = []
+        seen_media: set[str] = set()
+        count = 0
+        for r in rows:
+            aff = normalize_persona_affinity(r["persona_affinity"])
+            if aff == "dislike":
+                continue
+            score_raw = r["self_score"]
+            if score_raw is not None:
+                try:
+                    score_val = float(score_raw)
+                except (TypeError, ValueError):
+                    score_val = 0.0
+                if 0.0 < score_val <= 4.0:
+                    continue
+            mkey = str(r["media_key"] or "")
+            if mkey in seen_media:
+                continue
+            seen_media.add(mkey)
+            count += 1
+            up_name = str(r["up_name"] or "").strip()
+            up_mid = str(r["up_mid"] or "").strip()
+            zone = str(r["tname"] or "").strip()
+            title = str(r["title"] or "").strip()
+            if up_name:
+                owner_ups.add(up_name)
+            if up_mid:
+                owner_up_mids.add(up_mid)
+            if zone:
+                owner_zones.add(zone)
+            if title:
+                if len(recent_titles) < 10:
+                    recent_titles.append(title[:80])
+                for kw in _extract_owner_keywords(title):
+                    if len(owner_keywords) >= _OWNER_KEYWORD_LIMIT:
+                        break
+                    owner_keywords.add(kw)
+        return {
+            "owner_ups": owner_ups,
+            "owner_up_mids": owner_up_mids,
+            "owner_zones": owner_zones,
+            "owner_keywords": owner_keywords,
+            "recent_titles": recent_titles,
+            "count": count,
+        }
 
     async def get_recent_taste_summary(self, days: int = 7) -> dict[str, Any]:
         """Summarize recent watch zones, average scores, persona affinities, liked/disliked zones, taste reasons, and items."""
@@ -3241,6 +3421,172 @@ class WatchStore:
         ]
 
     list_replied_comments = list_comment_interactions
+
+    # ------------------------------------------------------------------
+    # Douyin Comment @ / Reply Interaction Ledger (Issue #22, opaque string cid)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _norm_douyin_cid(cid: Any) -> str:
+        if cid is None or isinstance(cid, bool):
+            return ""
+        text = str(cid).strip()
+        if not text or text in ("0", "None", "null"):
+            return ""
+        return text[:64]
+
+    async def is_douyin_comment_handled(self, cid: str) -> bool:
+        """Return True if a Douyin comment `cid` has already been handled/replied/skipped."""
+        key = self._norm_douyin_cid(cid)
+        if not key:
+            return False
+        async with self._lock:
+            conn = self._require_conn()
+            async with conn.execute(
+                "SELECT 1 FROM douyin_replied_comments WHERE cid = ? LIMIT 1",
+                (key,),
+            ) as cur:
+                return (await cur.fetchone()) is not None
+
+    async def record_douyin_comment_interaction(
+        self,
+        cid: str,
+        *,
+        notice_id: str = "",
+        feed_kind: str = "at",
+        aweme_id: str = "",
+        root_cid: str = "",
+        sender_uid: str = "",
+        sender_sec_uid: str = "",
+        sender_name: str = "",
+        incoming_text: str = "",
+        reply_text: str = "",
+        decision: str = "reply",
+        reason: str = "",
+        companion_umo: str = "",
+        bound_user_label: str = "",
+        provider_used: str = "",
+        created_at: float | None = None,
+        **_ignored: Any,
+    ) -> bool:
+        """Persist a handled Douyin comment interaction keyed by opaque string `cid`."""
+        key = self._norm_douyin_cid(cid)
+        if not key:
+            return False
+        ts = self._clock() if created_at is None else float(created_at)
+        norm_kind = "reply" if str(feed_kind or "").strip().lower() == "reply" else "at"
+        norm_dec = str(decision or "reply").strip().lower()[:32] or "reply"
+        async with self._lock:
+            conn = self._require_conn()
+            async with conn.execute(
+                """
+                INSERT INTO douyin_replied_comments (
+                    cid, notice_id, feed_kind, aweme_id, root_cid,
+                    sender_uid, sender_sec_uid, sender_name,
+                    incoming_text, reply_text, decision, reason,
+                    companion_umo, bound_user_label, provider_used, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(cid) DO UPDATE SET
+                    reply_text = CASE WHEN excluded.reply_text != '' THEN excluded.reply_text ELSE douyin_replied_comments.reply_text END,
+                    decision = excluded.decision,
+                    reason = excluded.reason,
+                    companion_umo = CASE WHEN excluded.companion_umo != '' THEN excluded.companion_umo ELSE douyin_replied_comments.companion_umo END,
+                    bound_user_label = CASE WHEN excluded.bound_user_label != '' THEN excluded.bound_user_label ELSE douyin_replied_comments.bound_user_label END,
+                    provider_used = CASE WHEN excluded.provider_used != '' THEN excluded.provider_used ELSE douyin_replied_comments.provider_used END
+                """,
+                (
+                    key,
+                    str(notice_id or "").strip()[:64],
+                    norm_kind,
+                    str(aweme_id or "").strip()[:32],
+                    str(root_cid or "").strip()[:64],
+                    str(sender_uid or "").strip()[:64],
+                    str(sender_sec_uid or "").strip()[:128],
+                    str(sender_name or "").strip()[:120],
+                    str(incoming_text or "").strip()[:400],
+                    str(reply_text or "").strip()[:400],
+                    norm_dec,
+                    str(reason or "").strip()[:240],
+                    str(companion_umo or "").strip()[:160],
+                    str(bound_user_label or "").strip()[:80],
+                    str(provider_used or "").strip()[:160],
+                    ts,
+                ),
+            ):
+                pass
+            await conn.commit()
+        return True
+
+    async def count_douyin_comment_replies_today(self, *, date_str: str | None = None) -> int:
+        """Count actually posted Douyin comment replies (`decision = 'reply'`) for today (Asia/Shanghai)."""
+        day = str(date_str or self._date_fn()).strip()
+        tz = _local_tzinfo()
+        try:
+            dt = datetime.strptime(day, "%Y-%m-%d").replace(tzinfo=tz)
+            day_start = dt.timestamp()
+            day_end = (dt + timedelta(days=1)).timestamp()
+        except ValueError:
+            now = self._clock()
+            day_start = now - 86_400.0
+            day_end = now + 1.0
+        async with self._lock:
+            conn = self._require_conn()
+            async with conn.execute(
+                """
+                SELECT COUNT(*) AS cnt
+                FROM douyin_replied_comments
+                WHERE decision = 'reply'
+                  AND created_at >= ?
+                  AND created_at < ?
+                """,
+                (day_start, day_end),
+            ) as cur:
+                row = await cur.fetchone()
+        return int(row["cnt"]) if row is not None else 0
+
+    async def list_douyin_comment_interactions(self, limit: int = 20) -> list[dict[str, Any]]:
+        """Return recent Douyin comment @/reply interaction records (newest first)."""
+        try:
+            lim = max(1, min(200, int(limit)))
+        except (TypeError, ValueError):
+            lim = 20
+        async with self._lock:
+            conn = self._require_conn()
+            async with conn.execute(
+                """
+                SELECT cid, notice_id, feed_kind, aweme_id, root_cid,
+                       sender_uid, sender_sec_uid, sender_name,
+                       incoming_text, reply_text, decision, reason,
+                       companion_umo, bound_user_label, provider_used, created_at
+                FROM douyin_replied_comments
+                ORDER BY created_at DESC, cid DESC
+                LIMIT ?
+                """,
+                (lim,),
+            ) as cur:
+                rows = await cur.fetchall()
+        return [
+            {
+                "platform": "douyin",
+                "cid": str(r["cid"]),
+                "notice_id": str(r["notice_id"] or ""),
+                "feed_kind": str(r["feed_kind"] or "at"),
+                "aweme_id": str(r["aweme_id"] or ""),
+                "root_cid": str(r["root_cid"] or ""),
+                "sender_uid": str(r["sender_uid"] or ""),
+                "sender_sec_uid": str(r["sender_sec_uid"] or ""),
+                "sender_name": str(r["sender_name"] or ""),
+                "incoming_text": str(r["incoming_text"] or ""),
+                "reply_text": str(r["reply_text"] or ""),
+                "decision": str(r["decision"] or ""),
+                "reason": str(r["reason"] or ""),
+                "companion_umo": str(r["companion_umo"] or ""),
+                "bound_user_label": str(r["bound_user_label"] or ""),
+                "provider_used": str(r["provider_used"] or ""),
+                "created_at": float(r["created_at"]),
+            }
+            for r in rows
+        ]
 
     # ------------------------------------------------------------------
     # Dual-Gate Audit Log & Rejected Video Retention / Restore (Issue #2)

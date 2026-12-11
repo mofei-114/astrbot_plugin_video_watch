@@ -610,6 +610,8 @@
         pick_provider_id: "",
         share_copy_provider_id: "",
         bili_following_only: false,
+        exempt_social_watch_from_limit: true,
+        owner_taste_bias_weight: 0.8,
       },
       role_gate: {
         gate_mode: "auto",
@@ -683,6 +685,14 @@
         web_search_enabled: false,
         web_search_daily_limit: 10,
         web_search_timeout_s: 8,
+        douyin_enabled: false,
+        douyin_poll_interval_minutes: 20,
+        douyin_reply_scope: "owner_only",
+        douyin_owner_id: "",
+        douyin_whitelist_ids: [],
+        douyin_whitelist_bindings: [],
+        douyin_daily_reply_limit: 3,
+        douyin_min_reply_interval_s: 180,
       },
     };
 
@@ -1232,6 +1242,15 @@
               provider_name: effProvName,
               source: replySlot ? "explicit" : "active_chat",
             },
+            douyin: {
+              enabled: Boolean(mockConfig.comment_interact.douyin_enabled),
+              running: Boolean(mockConfig.comment_interact.douyin_enabled && mockState.douyinLoggedIn),
+              reply_scope: mockConfig.comment_interact.douyin_reply_scope || "owner_only",
+              owner_id: mockConfig.comment_interact.douyin_owner_id || "",
+              daily_reply_limit: mockConfig.comment_interact.douyin_daily_reply_limit,
+              today_replies: 0,
+              recent_interactions: [],
+            },
           };
         }
         if (clean === "config") return deepClone(mockConfig);
@@ -1567,6 +1586,35 @@
           return preview;
         }
         if (clean === "comment-interact/run") {
+          const reqPlatform = String(body.platform || "bilibili").toLowerCase();
+          if (reqPlatform === "douyin") {
+            if (!mockConfig.comment_interact.douyin_enabled) {
+              return {
+                platform: "douyin",
+                status: "disabled",
+                dry_run: Boolean(body.dry_run),
+                fetched_count: 0,
+                actionable_count: 0,
+                replied_count: 0,
+                skipped_count: 0,
+                failed_count: 0,
+                reason: "抖音评论区 @ 互动默认关闭，请先在「详细设置 → 高级抖音配置」中开启并配置主人标识。",
+                items: [],
+              };
+            }
+            return {
+              platform: "douyin",
+              status: "no_actionable_items",
+              dry_run: Boolean(body.dry_run),
+              fetched_count: 0,
+              actionable_count: 0,
+              replied_count: 0,
+              skipped_count: 0,
+              failed_count: 0,
+              reason: "预览试查完成：近期没有新的抖音主人/白名单 @ 或评论回复消息。",
+              items: [],
+            };
+          }
           return {
             status: "ok",
             dry_run: Boolean(body.dry_run),
@@ -1775,6 +1823,7 @@
       bindings: [],
       companion_targets: [],
       resolved_default_provider: null,
+      douyin: null,
     },
     previewSkinIndex: 0,
     breakerTickTimer: null,
@@ -3457,6 +3506,46 @@
     if (recEl) recEl.checked = ciCfg.record_to_companion !== false;
 
     populateSmartLlmSlotSelects(false);
+    renderCommentInteractDouyinStatus();
+  }
+
+  function renderCommentInteractDouyinStatus() {
+    const bar = $("ci-douyin-bar");
+    if (!bar) return;
+    const dySt = state.commentInteract.douyin;
+    if (!dySt || typeof dySt !== "object") {
+      bar.hidden = true;
+      return;
+    }
+    bar.hidden = false;
+    const ciCfg = (state.config && state.config.comment_interact) || {};
+    const enabled = Boolean(dySt.enabled !== undefined ? dySt.enabled : ciCfg.douyin_enabled);
+    const running = Boolean(dySt.running);
+    const pill = $("ci-dy-enabled-pill");
+    if (pill) {
+      pill.textContent = enabled ? (running ? "运行中" : "已开启") : "未开启";
+      pill.className = `status-pill ${enabled ? "pill-success" : "pill-neutral"}`;
+    }
+    const dyLimit = Number(dySt.daily_reply_limit ?? ciCfg.douyin_daily_reply_limit ?? 3);
+    const dyToday = Number(dySt.today_replies ?? 0);
+    const badge = $("ci-dy-quota-badge");
+    if (badge) {
+      badge.textContent = `今日回复 ${dyToday} / ${formatCapDisplay(dyLimit)}`;
+      badge.className = dyLimit > 0 && dyToday >= dyLimit ? "mini-badge is-warn" : "mini-badge";
+    }
+    const hintEl = $("ci-dy-scope-hint");
+    if (hintEl) {
+      const scope = String(dySt.reply_scope || ciCfg.douyin_reply_scope || "owner_only");
+      const scopeText = scope === "whitelist" ? "仅回复白名单好友" : "仅回复主人";
+      const ownerConfigured = Boolean(String(dySt.owner_id ?? ciCfg.douyin_owner_id ?? "").trim());
+      const recentCount = Array.isArray(dySt.recent_interactions) ? dySt.recent_interactions.length : 0;
+      const parts = [
+        `范围：${scopeText}`,
+        ownerConfigured ? "已配主人标识" : "尚未填主人标识",
+        recentCount > 0 ? `近期记录 ${recentCount} 条` : "复用 B 站看片/联网/门禁设置",
+      ];
+      hintEl.textContent = parts.join(" · ");
+    }
   }
 
   function renderCommentInteractBindings() {
@@ -3664,8 +3753,10 @@
         bindings: Array.isArray(data?.bindings) ? data.bindings : [],
         companion_targets: Array.isArray(data?.companion_targets) ? data.companion_targets : [],
         resolved_default_provider: data?.resolved_default_provider || null,
+        douyin: data?.douyin && typeof data.douyin === "object" ? data.douyin : null,
       };
       populateCommentInteractForm();
+      renderCommentInteractDouyinStatus();
       renderCommentInteractBindings();
       renderCommentInteractHistory();
       renderCommentVerifications();
@@ -3950,6 +4041,71 @@
       if (btn) {
         btn.disabled = false;
         btn.textContent = "演练巡检一次（不发评论）";
+      }
+    }
+  }
+
+  async function handleRunDouyinCommentInteract() {
+    const btn = $("btn-ci-dy-run");
+    const mount = $("ci-run-result");
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "试查抖音 @ 中…";
+    }
+    if (mount) {
+      mount.hidden = false;
+      mount.innerHTML = `<div class="loading-box" style="margin-top:0"><span class="spinner" aria-hidden="true"></span><div><strong>正在试查抖音评论区 @ / 回复消息…</strong><p class="muted-text text-sm">严格受角色状态门禁、主人/白名单范围与风控熔断保护</p></div></div>`;
+    }
+    try {
+      const res = await apiPost("comment-interact/run", { platform: "douyin", respect_role_gate: true, dry_run: false }, 45000);
+      const dyRes = (res && res.douyin && typeof res.douyin === "object") ? res.douyin : (res || {});
+      const runStatus = String(dyRes.status || "ok").toLowerCase();
+      const fetched = Number(dyRes.fetched_count ?? dyRes.fetched ?? 0);
+      const actionable = Number(dyRes.actionable_count ?? dyRes.actionable ?? 0);
+      const replied = Number(dyRes.replied_count ?? dyRes.replied ?? 0);
+      const skipped = Number(dyRes.skipped_count ?? dyRes.skipped ?? 0);
+      const failed = Number(dyRes.failed_count ?? dyRes.failed ?? 0);
+      const isAlert = ["disabled", "not_logged_in", "daily_cap_reached", "captcha_cooldown", "deferred_by_role_gate", "feed_error", "error", "rate_limited"].includes(runStatus);
+      const statusTitles = {
+        disabled: "抖音评论区 @ 互动尚未开启",
+        not_logged_in: "尚未登录抖音账号",
+        daily_cap_reached: "今日抖音评论回复已达上限",
+        captcha_cooldown: "抖音评论互动处于风控冷却期（绝不绕过验证）",
+        deferred_by_role_gate: "角色状态门禁判定此刻暂不回复",
+        no_actionable_items: "抖音评论区试查完成 · 暂无待回复消息",
+        feed_error: "拉取抖音评论通知失败",
+      };
+      const title = statusTitles[runStatus] || "抖音评论区 @ 试查完成";
+      const reason = String(dyRes.reason || dyRes.gate?.reason || dyRes.error || (replied > 0 ? `本轮已按规则回复 ${replied} 条抖音评论。` : "已完成一轮抖音评论通知巡检。"));
+      if (mount) {
+        mount.hidden = false;
+        mount.innerHTML = `
+          <div class="rg-verdict-banner ${isAlert ? "is-block" : "is-silent"}">
+            <div class="rg-verdict-title">${escapeHtml(title)}</div>
+            <div class="rg-verdict-reason">${escapeHtml(reason)}</div>
+            <div class="rg-chips" style="margin-top:4px">
+              <span class="chip">平台：抖音</span>
+              <span class="chip">拉取：${fetched} 条</span>
+              <span class="chip">待评估：${actionable} 条</span>
+              <span class="chip">已回复：${replied} 条</span>
+              <span class="chip">跳过：${skipped} 条</span>
+              ${failed > 0 ? `<span class="chip">失败：${failed} 条</span>` : ""}
+            </div>
+          </div>
+        `;
+      }
+      showToast(title, isAlert ? "warning" : "success");
+      await loadCommentInteract(true);
+    } catch (err) {
+      if (mount) {
+        mount.hidden = false;
+        mount.innerHTML = `<div class="alert-card alert-warning"><div class="alert-card-body"><strong>抖音评论试查未完成</strong><p class="text-sm" style="margin-top:4px">${escapeHtml(err.message || "请检查抖音登录态与风控配置后重试")}</p></div></div>`;
+      }
+      showToast(err.message || "抖音评论试查失败", "error");
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = "手动试查抖音 @";
       }
     }
   }
@@ -8319,6 +8475,13 @@
       handleTestRoleGate("comment_reply", $("ci-run-result"), $("btn-ci-test-gate"));
     });
     $("btn-ci-dry-run").addEventListener("click", handleDryRunCommentInteract);
+    $("btn-ci-dy-run").addEventListener("click", handleRunDouyinCommentInteract);
+    $("btn-ci-dy-goto-settings").addEventListener("click", () => {
+      switchTab("settings");
+      switchSettingsPage("douyin-advanced");
+      const target = $("settings-sec-douyin-comment");
+      if (target) target.scrollIntoView({ behavior: "smooth", block: "start" });
+    });
     $("btn-refresh-ci").addEventListener("click", () => loadCommentInteract());
     $("btn-save-ci-config").addEventListener("click", handleSaveCommentInteractConfig);
     $("ci-reply-provider").addEventListener("change", (ev) => {

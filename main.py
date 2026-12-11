@@ -196,6 +196,43 @@ else:
 # and sharing happen directly in QQ while BilibiliAuthManager + BilibiliHttpClient stay active.
 _ = _douyin_adapter_module
 
+
+def _load_douyin_comment_classes() -> tuple[Any, Any]:
+    """Defensively import Issue #22 `DouyinCommentClient` + `DouyinCommentInteractor` (fail-open)."""
+    client_cls: Any = None
+    interactor_cls: Any = None
+    try:
+        if __package__:
+            from .video_watch.providers.douyin.comment_client import (
+                DouyinCommentClient as client_cls,
+            )
+        else:
+            from video_watch.providers.douyin.comment_client import (
+                DouyinCommentClient as client_cls,
+            )
+    except Exception as exc:  # pragma: no cover - optional module during partial upgrades
+        logger.debug("[video_watch] DouyinCommentClient unavailable: %s", exc)
+        client_cls = None
+    try:
+        if __package__:
+            from .video_watch.companion.comment_interact import (
+                DouyinCommentInteractor as interactor_cls,
+            )
+        else:
+            from video_watch.companion.comment_interact import (
+                DouyinCommentInteractor as interactor_cls,
+            )
+    except Exception as exc:  # pragma: no cover - optional module during partial upgrades
+        logger.debug("[video_watch] DouyinCommentInteractor unavailable: %s", exc)
+        interactor_cls = None
+    return client_cls, interactor_cls
+
+
+async def _maybe_await(value: Any) -> Any:
+    if inspect.isawaitable(value):
+        return await value
+    return value
+
 PLUGIN_NAME = "astrbot_plugin_video_watch"
 LEGACY_PLUGIN_NAME = "astrbot_plugin_douyin_watch"
 PLUGIN_VERSION = "1.3.3"
@@ -537,6 +574,8 @@ class VideoWatchPlugin(Star):
         self.reactive: VideoWatchService | None = None
         self.proactive: ProactiveBrowseOrchestrator | None = None
         self.comment_interactor: BilibiliCommentInteractor | None = None
+        self.douyin_comment_client: Any = None
+        self.douyin_comment_interactor: Any = None
         self.web_api: VideoWatchWebAPI | None = None
 
         self.extension_api: VideoExtensionAPI = VideoExtensionAPI(PLUGIN_VERSION, self.bridge)
@@ -617,6 +656,95 @@ class VideoWatchPlugin(Star):
     def clear_bilibili_adapter_breaker(self) -> None:
         """Backward-compatible wrapper that clears in-memory runtime breakers."""
         self.reset_all_runtime_breakers()
+
+    # ------------------------------------------------------------------
+    # Issue #22: Douyin comment @ / reply interaction lifecycle (default OFF)
+    # ------------------------------------------------------------------
+
+    def _douyin_comment_enabled(self) -> bool:
+        ci_cfg = getattr(self, "comment_interact_config", None)
+        val = getattr(ci_cfg, "douyin_enabled", None) if ci_cfg is not None else None
+        if val is None:
+            raw_cfg = getattr(self, "config", None)
+            ci = raw_cfg.get("comment_interact") if isinstance(raw_cfg, Mapping) else None
+            val = ci.get("douyin_enabled", False) if isinstance(ci, Mapping) else False
+        return val is True
+
+    def _build_douyin_comment_stack(self) -> None:
+        """Construct the Douyin comment client + interactor on the shared browser (zero extra Edge)."""
+        self.douyin_comment_client = None
+        self.douyin_comment_interactor = None
+        shared_browser = getattr(self, "shared_browser", None)
+        store = getattr(self, "store", None)
+        if shared_browser is None or store is None:
+            return
+        client_cls, interactor_cls = _load_douyin_comment_classes()
+        if client_cls is None or interactor_cls is None:
+            return
+        try:
+            self.douyin_comment_client = client_cls(
+                shared_browser,
+                getattr(self, "watch_config", None),
+                store=store,
+            )
+            self.douyin_comment_interactor = interactor_cls(
+                comment_client=self.douyin_comment_client,
+                watch_service=getattr(self, "reactive", None),
+                bridge=getattr(self, "bridge", None),
+                role_gate=getattr(self, "role_gate", None),
+                store=store,
+                config=getattr(self, "comment_interact_config", None),
+                context=getattr(self, "context", None),
+                shared_browser=shared_browser,
+            )
+        except Exception as exc:
+            logger.warning(
+                "[%s] Douyin comment interactor init skipped: %s: %s",
+                PLUGIN_NAME,
+                type(exc).__name__,
+                exc,
+            )
+            self.douyin_comment_client = None
+            self.douyin_comment_interactor = None
+
+    async def _sync_douyin_comment_interactor(self) -> None:
+        """Push latest config and start/stop the Douyin comment loop (only runs when douyin_enabled)."""
+        client = getattr(self, "douyin_comment_client", None)
+        watch_cfg = getattr(self, "watch_config", None)
+        if client is not None and hasattr(client, "config") and watch_cfg is not None:
+            try:
+                client.config = watch_cfg
+            except Exception:
+                pass
+        interactor = getattr(self, "douyin_comment_interactor", None)
+        if interactor is None:
+            return
+        upd = getattr(interactor, "update_config", None)
+        if callable(upd):
+            try:
+                await _maybe_await(upd(getattr(self, "comment_interact_config", None)))
+            except Exception as exc:
+                logger.debug("[%s] douyin_comment_interactor.update_config failed: %s", PLUGIN_NAME, exc)
+        try:
+            if self._douyin_comment_enabled():
+                start_fn = getattr(interactor, "start", None)
+                if callable(start_fn):
+                    await _maybe_await(start_fn())
+            else:
+                stop_fn = getattr(interactor, "stop", None)
+                if callable(stop_fn):
+                    await _maybe_await(stop_fn())
+        except Exception as exc:
+            logger.warning("[%s] Douyin comment interactor start/stop failed: %s", PLUGIN_NAME, exc)
+
+    async def _stop_douyin_comment_interactor(self) -> None:
+        interactor = getattr(self, "douyin_comment_interactor", None)
+        stop_fn = getattr(interactor, "stop", None) if interactor is not None else None
+        if callable(stop_fn):
+            try:
+                await _maybe_await(stop_fn())
+            except Exception as exc:
+                logger.warning("[%s] Error stopping Douyin comment interactor: %s", PLUGIN_NAME, exc)
 
     async def initialize(self) -> None:
         """Initialize legacy migration, SQLite store, Douyin + Bilibili stacks, adapters, and Web API."""
@@ -741,6 +869,7 @@ class VideoWatchPlugin(Star):
             config=self.comment_interact_config,
             context=self.context,
         )
+        self._build_douyin_comment_stack()
 
         # 4. Mount built-in AstrBot Dashboard Web API
         self.web_api = VideoWatchWebAPI(self)
@@ -750,6 +879,8 @@ class VideoWatchPlugin(Star):
             self.proactive.start()
         if self.comment_interact_config.enabled:
             self.comment_interactor.start()
+        if self._douyin_comment_enabled():
+            await self._sync_douyin_comment_interactor()
         self._start_bili_cookie_refresh_loop()
 
         logger.info(
@@ -874,6 +1005,9 @@ class VideoWatchPlugin(Star):
                 self.comment_interactor.start()
             else:
                 await self.comment_interactor.stop()
+        if getattr(self, "douyin_comment_interactor", None) is None and self._douyin_comment_enabled():
+            self._build_douyin_comment_stack()
+        await self._sync_douyin_comment_interactor()
 
     async def terminate(self) -> None:
         """Unregister Web API routes, stop proactive & comment loops, and close all transports & SQLite cleanly."""
@@ -897,9 +1031,12 @@ class VideoWatchPlugin(Star):
             except Exception as exc:
                 logger.warning("[%s] Error stopping comment interactor: %s", PLUGIN_NAME, exc)
 
+        await self._stop_douyin_comment_interactor()
+
         await self._stop_bili_cookie_refresh_loop()
 
         for label, obj in (
+            ("Douyin comment client", getattr(self, "douyin_comment_client", None)),
             ("Douyin DM client", self.dm_client),
             ("Douyin browser transport", self.browser_transport),
             ("Douyin shared browser", self.shared_browser),
@@ -912,7 +1049,7 @@ class VideoWatchPlugin(Star):
         ):
             if obj is not None and callable(getattr(obj, "close", None)):
                 try:
-                    await obj.close()
+                    await _maybe_await(obj.close())
                 except Exception as exc:
                     logger.warning("[%s] Error closing %s: %s", PLUGIN_NAME, label, exc)
 

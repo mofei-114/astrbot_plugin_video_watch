@@ -240,13 +240,32 @@ async def test_web_api_tier1_bili_cookie_qr_links_and_push_qq(tmp_path: Path) ->
     sent_messages: list[tuple[str, Any, bool]] = []
     ctx = _FakeAstrBotContext()
 
+    def _image_part_path(part: Any) -> str:
+        if isinstance(part, dict):
+            return str(part.get("file") or "") if part.get("type") == "image" else ""
+        raw_type = getattr(part, "type", "")
+        type_name = str(getattr(raw_type, "value", raw_type) or type(part).__name__).strip().lower()
+        if type_name != "image":
+            return ""
+        path_attr = str(getattr(part, "path", "") or "").strip()
+        if path_attr:
+            return path_attr
+        file_attr = str(getattr(part, "file", "") or "").strip()
+        if file_attr.startswith("file:///"):
+            file_attr = file_attr[len("file:///") :]
+        elif file_attr.startswith("file://"):
+            file_attr = file_attr[len("file://") :]
+        return file_attr
+
     async def _fake_send_message(target_umo: str, chain: Any) -> bool:
-        # Verify temporary PNG exists during send_message!
+        # Verify temporary PNG exists during send_message (host AstrBot MessageChain or plain list)!
         img_exists = False
-        if isinstance(chain, list):
-            for part in chain:
-                if isinstance(part, dict) and part.get("type") == "image":
-                    img_exists = Path(part["file"]).is_file()
+        parts = chain if isinstance(chain, list) else getattr(chain, "chain", None)
+        if isinstance(parts, (list, tuple)):
+            for part in parts:
+                img_path = _image_part_path(part)
+                if img_path and Path(img_path).is_file():
+                    img_exists = True
         sent_messages.append((target_umo, chain, img_exists))
         return True
 

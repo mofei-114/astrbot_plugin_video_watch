@@ -1450,6 +1450,19 @@
             </div>
           </div>
 
+          <div id="ci-douyin-bar" class="ci-douyin-bar" hidden>
+            <div class="ci-douyin-bar-info">
+              <span class="platform-tag tag-douyin">抖音评论区 @ 互动</span>
+              <span id="ci-dy-enabled-pill" class="status-pill pill-neutral">未开启</span>
+              <span id="ci-dy-quota-badge" class="mini-badge">今日回复 0 / 3</span>
+              <span id="ci-dy-scope-hint" class="muted-text text-xs">默认关闭 · 严控仅主人/白名单，自动复用上方看片、联网搜索与状态门禁</span>
+            </div>
+            <div class="ci-douyin-bar-actions">
+              <button id="btn-ci-dy-run" type="button" class="btn btn-secondary btn-sm">手动试查抖音 @</button>
+              <button id="btn-ci-dy-goto-settings" type="button" class="btn btn-ghost btn-sm">去抖音风控设置 →</button>
+            </div>
+          </div>
+
           <div id="ci-run-result" hidden></div>
 
           <div>
@@ -2591,6 +2604,27 @@
                   </span>
                   <span class="switch"><input type="checkbox" data-cfg="proactive.cross_channel_context_hint"><span class="switch-track"><span class="switch-thumb"></span></span></span>
                 </label>
+                <label class="toggle-row">
+                  <span class="toggle-copy">
+                    <strong>评论 @ 与待看免占每日刷片额度</strong>
+                    <small>
+                      <span class="hint-line hint-on"><em>打开后：</em>推荐默认：主人在评论区 @ 或待看清单里推荐的视频不扣每日刷片次数，自主刷片满额时也能继续看</span>
+                      <span class="hint-line hint-off"><em>关闭后：</em>评论 @ 与待看视频和自主刷片共用每日观看上限</span>
+                    </small>
+                  </span>
+                  <span class="switch"><input type="checkbox" data-cfg="proactive.exempt_social_watch_from_limit"><span class="switch-track"><span class="switch-thumb"></span></span></span>
+                </label>
+              </div>
+
+              <div class="settings-fields-row">
+                <label class="field">
+                  <span class="field-label">主人推荐/爱看挑片倾向权重（0 ~ 3）</span>
+                  <div class="input-unit-wrap">
+                    <input type="number" class="input" step="0.1" min="0" max="3" data-cfg="proactive.owner_taste_bias_weight" data-type="float">
+                    <span class="input-unit">权重</span>
+                  </div>
+                  <small class="field-hint">作用：自主刷片挑片时温和留意主人通过待看或评论 @ 推荐过的 UP、分区与主题（单条加分封顶，绝不绑架角色自身口味）。默认：0.8（填 0 表示完全不加权）。</small>
+                </label>
               </div>
 
               <div class="grid-3 settings-fields-row">
@@ -3296,6 +3330,87 @@
                     <span class="input-unit">秒</span>
                   </div>
                   <small class="field-hint">默认 180 秒 = 3 分钟内未扫码自动结束会话。</small>
+                </label>
+              </div>
+            </article>
+
+            <!-- 03. 抖音评论区 @/回复互动（默认关闭 · 严格风控） -->
+            <article class="card settings-section" id="settings-sec-douyin-comment">
+              <div class="panel-heading">
+                <div class="section-title-wrap">
+                  <span class="section-index">03</span>
+                  <div>
+                    <h3>抖音评论区 @/回复互动（默认关闭 · 严格风控）</h3>
+                    <p class="panel-sub">收到抖音 @ 或评论回复时按角色状态自然回复，仅限主人或白名单，绝不向陌生路人发评；自动复用 B 站已配好的「回复前先看视频」「联网搜索」和「状态门禁」，触发验证立即冷却 2 小时且绝不绕过</p>
+                  </div>
+                </div>
+              </div>
+
+              <div class="settings-grid">
+                <label class="toggle-row">
+                  <span class="toggle-copy">
+                    <strong>开启抖音评论区 @/回复互动（高风控，默认关闭）</strong>
+                    <small>
+                      <span class="hint-line hint-on"><em>打开后：</em>后台按下方低频节奏检查抖音 @ 与评论回复通知，仅回复主人或白名单，并受每日上限与冷却保护</span>
+                      <span class="hint-line hint-off"><em>关闭后：</em>推荐默认：绝不在抖音评论区公开发布任何评论</span>
+                    </small>
+                  </span>
+                  <span class="switch"><input type="checkbox" data-cfg="comment_interact.douyin_enabled"><span class="switch-track"><span class="switch-thumb"></span></span></span>
+                </label>
+              </div>
+
+              <div class="grid-3 settings-fields-row">
+                <label class="field">
+                  <span class="field-label">允许回复范围</span>
+                  <select class="select" data-cfg="comment_interact.douyin_reply_scope">
+                    <option value="owner_only">仅回复主人（推荐，最安全）</option>
+                    <option value="whitelist">仅回复白名单好友</option>
+                  </select>
+                  <small class="field-hint">作用：严控抖音公开互动范围，不开放陌生路人回复。</small>
+                </label>
+                <label class="field">
+                  <span class="field-label">抖音主人标识（数字 ID / 抖音号 / 精确昵称）</span>
+                  <input type="text" class="input" placeholder="填写数字 ID、抖音号或精确昵称" data-cfg="comment_interact.douyin_owner_id">
+                  <small class="field-hint">填数字 ID 或抖音号不怕对方改昵称；留空且无白名单时不回复。</small>
+                </label>
+                <label class="field">
+                  <span class="field-label">通知轮询间隔</span>
+                  <div class="input-unit-wrap">
+                    <input type="number" class="input" min="10" max="240" data-cfg="comment_interact.douyin_poll_interval_minutes" data-type="int">
+                    <span class="input-unit">分钟</span>
+                  </div>
+                  <small class="field-hint">默认 20 分钟（10~240），低频轮询降低风控。</small>
+                </label>
+              </div>
+
+              <div class="grid-2 settings-fields-row">
+                <label class="field">
+                  <span class="field-label">每日最多回复条数（建议保持 3~5）</span>
+                  <div class="input-unit-wrap">
+                    <input type="number" class="input" min="-1" max="50" data-cfg="comment_interact.douyin_daily_reply_limit" data-type="int">
+                    <span class="input-unit">条/天</span>
+                  </div>
+                  <small class="field-hint">默认 3 条；填 0 表示暂停发评，填 -1 代表无上限（高风控平台建议保持 3~5）。</small>
+                </label>
+                <label class="field">
+                  <span class="field-label">两次回复最小间隔</span>
+                  <div class="input-unit-wrap">
+                    <input type="number" class="input" min="60" max="1800" data-cfg="comment_interact.douyin_min_reply_interval_s" data-type="int">
+                    <span class="input-unit">秒</span>
+                  </div>
+                  <small class="field-hint">默认 180 秒 = 3 分钟（60~1800），防止短时间连续发评。</small>
+                </label>
+              </div>
+
+              <div class="grid-2 settings-fields-row">
+                <label class="field">
+                  <span class="field-label">抖音评论白名单标识（逗号或换行分隔）</span>
+                  <textarea class="input textarea-sm" rows="2" placeholder="支持数字 ID、抖音号或精确昵称（白名单模式生效）" data-cfg="comment_interact.douyin_whitelist_ids" data-type="list"></textarea>
+                </label>
+                <label class="field">
+                  <span class="field-label">抖音白名单→陪伴私聊绑定（可选，每行一条）</span>
+                  <textarea class="input textarea-sm" rows="2" placeholder="格式：抖音标识=私聊会话目标|称呼|抖音昵称|备注" data-cfg="comment_interact.douyin_whitelist_bindings" data-type="list"></textarea>
+                  <small class="field-hint">绑定后在抖音评论区认出熟人，自动沿用对应私聊人格与记忆。</small>
                 </label>
               </div>
             </article>

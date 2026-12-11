@@ -120,6 +120,10 @@ _AD_SPAM_MARKERS: tuple[str, ...] = (
     "#推广",
 )
 
+# Issue #21: low-weight owner-recommended (主人推荐/爱看) triage bias (0 disables; capped at 3.0)
+DEFAULT_OWNER_TASTE_BIAS_WEIGHT = 0.8
+MAX_OWNER_TASTE_BIAS_WEIGHT = 3.0
+
 _RERANK_THINK_RE = re.compile(r"<think>.*?</think>", re.IGNORECASE | re.DOTALL)
 _RERANK_FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
 
@@ -215,6 +219,9 @@ class ProactiveConfig:
     enable_watch_heartbeat: bool = False
     pick_provider_id: str = ""
     share_copy_provider_id: str = ""
+    # Issue #21: social (comment @ / watchlist) watch quota exemption & owner-taste low-weight bias
+    exempt_social_watch_from_limit: bool = True
+    owner_taste_bias_weight: float = DEFAULT_OWNER_TASTE_BIAS_WEIGHT
 
     # Opt-in Bilibili comment-section real `@` mention owner & dual-view verification
     enable_bili_comment_at_share: bool = False
@@ -407,6 +414,11 @@ class ProactiveConfig:
             enable_watch_heartbeat=_b(pro, "enable_watch_heartbeat", False),
             pick_provider_id=str(pro.get("pick_provider_id") or "").strip(),
             share_copy_provider_id=str(pro.get("share_copy_provider_id") or "").strip(),
+            exempt_social_watch_from_limit=_b(pro, "exempt_social_watch_from_limit", True),
+            owner_taste_bias_weight=min(
+                MAX_OWNER_TASTE_BIAS_WEIGHT,
+                _f(pro, "owner_taste_bias_weight", DEFAULT_OWNER_TASTE_BIAS_WEIGHT, lo=0.0),
+            ),
             enable_bili_comment_at_share=_b(pro, "enable_bili_comment_at_share", False),
             bili_comment_at_owner_mid=str(pro.get("bili_comment_at_owner_mid") or "").strip(),
             bili_comment_at_owner_name=str(pro.get("bili_comment_at_owner_name") or "").strip(),
@@ -530,6 +542,65 @@ class BrowseRunResult:
         return "\n".join(lines).strip()
 
 
+def compute_owner_taste_bonus(
+    candidate: BrowseCandidate,
+    *,
+    haystack: str = "",
+    owner_taste_hints: Mapping[str, Any] | None = None,
+    weight: float = DEFAULT_OWNER_TASTE_BIAS_WEIGHT,
+) -> float:
+    """Low-weight owner-recommended (主人推荐/爱看) bonus for candidate triage (Issue #21).
+
+    UP hit `+w`, zone hit `+0.5w`, keyword hit `+0.35w`; capped at `1.5w`. `w <= 0` -> 0.
+    """
+    try:
+        w = float(weight)
+    except (TypeError, ValueError):
+        return 0.0
+    if not (w > 0.0) or not isinstance(owner_taste_hints, Mapping):
+        return 0.0
+    w = min(MAX_OWNER_TASTE_BIAS_WEIGHT, w)
+
+    def _norm_set(key: str) -> set[str]:
+        raw = owner_taste_hints.get(key)
+        if not raw or isinstance(raw, (str, bytes)):
+            return set()
+        try:
+            return {str(x).strip().lower() for x in raw if str(x or "").strip()}
+        except TypeError:
+            return set()
+
+    owner_ups = _norm_set("owner_ups")
+    owner_up_mids = _norm_set("owner_up_mids")
+    owner_zones = _norm_set("owner_zones")
+    owner_keywords = _norm_set("owner_keywords")
+    if not (owner_ups or owner_up_mids or owner_zones or owner_keywords):
+        return 0.0
+
+    hay = haystack or " ".join(
+        [
+            candidate.title or "",
+            candidate.desc or "",
+            " ".join(candidate.tags or ()),
+        ]
+    ).lower()
+    bonus = 0.0
+    author = str(candidate.author_name or "").strip().lower()
+    up_mid = str(
+        getattr(candidate, "up_mid", "")
+        or (candidate.media.author.uid if getattr(candidate, "media", None) is not None else "")
+        or ""
+    ).strip().lower()
+    if (author and author in owner_ups) or (up_mid and up_mid in owner_up_mids):
+        bonus += w
+    zone = str(getattr(candidate, "tname", "") or "").strip().lower()
+    if zone and zone in owner_zones:
+        bonus += 0.5 * w
+    if any(kw and len(kw) >= 2 and kw in hay for kw in owner_keywords):
+        bonus += 0.35 * w
+    return round(min(bonus, 1.5 * w), 3)
+
+
 def score_browse_candidate(
     candidate: BrowseCandidate,
     *,
@@ -539,8 +610,14 @@ def score_browse_candidate(
     preferred_platform: str = "any",
     recent_up_count_24h: int = 0,
     interest_profile: InterestProfile | None = None,
+    owner_taste_hints: Mapping[str, Any] | None = None,
+    owner_taste_bias_weight: float = DEFAULT_OWNER_TASTE_BIAS_WEIGHT,
 ) -> tuple[bool, float, str]:
-    """Stage 0 metadata triage: filter spam/oversize items and assign a relevance score."""
+    """Stage 0 metadata triage: filter spam/oversize items and assign a relevance score.
+
+    Issue #21: optional low-weight owner-recommended bias (UP `+w`, zone `+0.5w`, keyword
+    `+0.35w`, capped at `1.5w`; `w <= 0` disables) applied after the interest profile.
+    """
     if not candidate.media_id:
         return False, 0.0, "missing_media_id"
     if candidate.media_type == "video" and candidate.duration_s > max_duration_s > 0:
@@ -613,6 +690,15 @@ def score_browse_candidate(
         delta, profile_note = interest_profile.soft_rank_adjustment(haystack)
         score = max(0.0, score + delta)
 
+    owner_bonus = compute_owner_taste_bonus(
+        candidate,
+        haystack=haystack,
+        owner_taste_hints=owner_taste_hints,
+        weight=owner_taste_bias_weight,
+    )
+    if owner_bonus > 0:
+        score += owner_bonus
+
     up_penalty = 0.0
     if recent_up_count_24h > 0:
         up_penalty = min(4.0, 1.5 * int(recent_up_count_24h))
@@ -627,6 +713,8 @@ def score_browse_candidate(
         reason_parts.append(f"interests={matched_interests}")
     if profile_note:
         reason_parts.append(profile_note)
+    if owner_bonus > 0:
+        reason_parts.append(f"owner_pref=+{owner_bonus:.2f}")
     if pref in ("douyin", "bilibili") and candidate.platform == pref:
         reason_parts.append(f"pref={pref}")
     if up_penalty > 0:
@@ -829,6 +917,29 @@ class ProactiveBrowseOrchestrator:
             str(getattr(self.proactive_config, "pick_provider_id", "") or "").strip()
             or str(getattr(self.watch_config, "pick_provider_id", "") or "").strip()
         )
+
+    def _exempt_social_watch_from_limit(self) -> bool:
+        return bool(
+            getattr(
+                self.proactive_config,
+                "exempt_social_watch_from_limit",
+                getattr(self.watch_config, "exempt_social_watch_from_limit", True),
+            )
+        )
+
+    def _owner_taste_bias_weight(self) -> float:
+        raw = getattr(
+            self.proactive_config,
+            "owner_taste_bias_weight",
+            getattr(self.watch_config, "owner_taste_bias_weight", DEFAULT_OWNER_TASTE_BIAS_WEIGHT),
+        )
+        try:
+            val = float(raw)
+        except (TypeError, ValueError):
+            return DEFAULT_OWNER_TASTE_BIAS_WEIGHT
+        if val != val:
+            return DEFAULT_OWNER_TASTE_BIAS_WEIGHT
+        return max(0.0, min(MAX_OWNER_TASTE_BIAS_WEIGHT, val))
 
     def _share_copy_provider_id(self) -> str:
         return (
@@ -3537,6 +3648,8 @@ class ProactiveBrowseOrchestrator:
         *,
         silent: bool,
         shared: bool | None = None,
+        source_tag: str | None = None,
+        owner_recommended: bool = False,
     ) -> dict[str, Any] | None:
         if not self.proactive_config.record_watch_to_companion:
             return None
@@ -3573,6 +3686,10 @@ class ProactiveBrowseOrchestrator:
                 kwargs["soft_score_gate"] = soft_gate
             if has_varkw or "store" in sig.parameters:
                 kwargs["store"] = self.store
+            if source_tag and (has_varkw or "source_tag" in sig.parameters):
+                kwargs["source_tag"] = source_tag
+            if owner_recommended and (has_varkw or "owner_recommended" in sig.parameters):
+                kwargs["owner_recommended"] = True
         except (TypeError, ValueError):
             pass
         try:
@@ -3727,6 +3844,20 @@ class ProactiveBrowseOrchestrator:
         except Exception:
             return {}
 
+    async def _safe_get_owner_recommended_signals(self, days: int = 30) -> dict[str, Any]:
+        """Fail-open read of recent owner-recommended taste signals (Issue #21)."""
+        if self._owner_taste_bias_weight() <= 0.0:
+            return {}
+        fn = getattr(self.store, "get_owner_recommended_signals", None)
+        if not callable(fn):
+            return {}
+        try:
+            res = await fn(days=days)
+            return dict(res) if isinstance(res, Mapping) else {}
+        except Exception as exc:
+            logger.debug("get_owner_recommended_signals skipped: %s", exc)
+            return {}
+
     async def _safe_get_skipped_ups(self) -> dict[str, dict[str, Any]]:
         fn = getattr(self.store, "get_skipped_ups", None)
         if not callable(fn):
@@ -3792,7 +3923,48 @@ class ProactiveBrowseOrchestrator:
 
     @staticmethod
     def _format_taste_summary_for_prompt(taste_summary_dict: Mapping[str, Any]) -> str:
-        """Build a concise role-gate taste prompt snippet including persona affinity tags & `taste_reason`."""
+        """Build a concise role-gate taste prompt snippet including persona affinity tags & `taste_reason`.
+
+        Issue #21: when `owner_signals` is present, appends ONE low-weight owner-recommended hint.
+        """
+        core = ProactiveBrowseOrchestrator._format_taste_core(taste_summary_dict)
+        owner_hint = ProactiveBrowseOrchestrator._format_owner_signals_for_prompt(
+            taste_summary_dict.get("owner_signals") if isinstance(taste_summary_dict, Mapping) else None
+        )
+        if owner_hint:
+            return f"{core}\n{owner_hint}" if core else owner_hint
+        return core
+
+    @staticmethod
+    def _format_owner_signals_for_prompt(owner_signals: Any) -> str:
+        """One-line low-weight owner-recommended direction hint (no IDs, no private chat)."""
+        if not isinstance(owner_signals, Mapping):
+            return ""
+
+        def _names(key: str, limit: int) -> list[str]:
+            raw = owner_signals.get(key)
+            if not raw or isinstance(raw, (str, bytes)):
+                return []
+            out: list[str] = []
+            try:
+                for val in raw:
+                    cleaned = " ".join(str(val or "").split()).strip()[:16]
+                    if cleaned and not cleaned.isdigit() and cleaned not in out:
+                        out.append(cleaned)
+                    if len(out) >= limit:
+                        break
+            except TypeError:
+                return []
+            return out
+
+        bits = _names("owner_zones", 3) + _names("owner_ups", 3) + _names("owner_keywords", 4)
+        if not bits:
+            return ""
+        return f"主人推荐/爱看方向：{'、'.join(bits[:8])}（可适当留意，仍按自己真实喜好判断）"[:160]
+
+    @staticmethod
+    def _format_taste_core(taste_summary_dict: Mapping[str, Any]) -> str:
+        """Core persona-affinity taste snippet (<=260 chars)."""
         base_text = str(taste_summary_dict.get("summary_text") or "").strip()
         reasons: list[str] = []
         seen: set[str] = set()
@@ -4096,7 +4268,9 @@ class ProactiveBrowseOrchestrator:
 
         if silent_by_gate or share_capped:
             if self.proactive_config.allow_silent_browse:
-                await self._safe_record_watch_to_companion(digest, silent=True, shared=False)
+                await self._safe_record_watch_to_companion(
+                    digest, silent=True, shared=False, source_tag="watchlist", owner_recommended=True
+                )
             self._last_status = "watched_silent" if silent_by_gate else "watched_share_capped"
             notes.append(f"已看完待看备忘录视频 {digest.media_key}（当前静默记录）")
             return BrowseRunResult(
@@ -4152,11 +4326,15 @@ class ProactiveBrowseOrchestrator:
                 author_id=eff_author_id,
             )
             await self.store.increment_usage(shares=1)
-            await self._safe_record_watch_to_companion(digest, silent=False, shared=True)
+            await self._safe_record_watch_to_companion(
+                digest, silent=False, shared=True, source_tag="watchlist", owner_recommended=True
+            )
             self._last_status = "shared"
         else:
             if self.proactive_config.allow_silent_browse:
-                await self._safe_record_watch_to_companion(digest, silent=True, shared=False)
+                await self._safe_record_watch_to_companion(
+                    digest, silent=True, shared=False, source_tag="watchlist", owner_recommended=True
+                )
             self._last_status = f"share_{share_out.reason}"
 
         return BrowseRunResult(
@@ -4211,15 +4389,26 @@ class ProactiveBrowseOrchestrator:
 
             usage = await self.store.get_daily_usage()
             watch_unlimited = is_unlimited_cap(self.proactive_config.daily_watch_limit)
-            if not watch_unlimited and usage["watches"] >= self.proactive_config.daily_watch_limit:
+            watch_cap_hit = (
+                not watch_unlimited and usage["watches"] >= self.proactive_config.daily_watch_limit
+            )
+            # Issue #21: owner-recommended watchlist items are exempt from the daily watch quota,
+            # so a full proactive quota (e.g. 20/20) must not block the pending watchlist queue.
+            defer_watch_cap = bool(
+                watch_cap_hit
+                and self._exempt_social_watch_from_limit()
+                and not keyword.strip()
+            )
+            watch_cap_notes = [
+                f"今日观看次数已达上限（{usage['watches']}/{self.proactive_config.daily_watch_limit}）"
+            ]
+            if watch_cap_hit and not defer_watch_cap:
                 self._last_status = "watch_cap_reached"
                 return BrowseRunResult(
                     status="watch_cap_reached",
                     keyword=keyword,
                     dry_run=eff_dry_run,
-                    notes=[
-                        f"今日观看次数已达上限（{usage['watches']}/{self.proactive_config.daily_watch_limit}）"
-                    ],
+                    notes=list(watch_cap_notes),
                 )
 
             share_unlimited = is_unlimited_cap(self.proactive_config.daily_share_limit)
@@ -4230,10 +4419,21 @@ class ProactiveBrowseOrchestrator:
             )
 
             notes: list[str] = []
-            if not eff_dry_run:
+            if not eff_dry_run and not defer_watch_cap:
                 await self._maybe_run_opt_in_video_archive(notes)
             pending_watchlist, nudged_watchlist = await self._maintain_watchlist_before_run(notes)
+            if defer_watch_cap and not pending_watchlist:
+                self._last_status = "watch_cap_reached"
+                return BrowseRunResult(
+                    status="watch_cap_reached",
+                    keyword=keyword,
+                    dry_run=eff_dry_run,
+                    notes=notes + watch_cap_notes,
+                )
             taste_summary_dict = await self._safe_get_recent_taste_summary(days=7)
+            owner_signals = await self._safe_get_owner_recommended_signals()
+            if owner_signals:
+                taste_summary_dict["owner_signals"] = owner_signals
             taste_summary_text = self._format_taste_summary_for_prompt(taste_summary_dict)
 
             # ---- Pre-Browse Role-State Gate (zero downloads / VLM calls when blocked!) ----
@@ -4298,6 +4498,17 @@ class ProactiveBrowseOrchestrator:
                     )
                     if wl_result is not None:
                         return wl_result
+
+            if defer_watch_cap:
+                # Watchlist consumed (or nothing runnable) -> proactive discovery stays quota-capped
+                self._last_status = "watch_cap_reached"
+                return BrowseRunResult(
+                    status="watch_cap_reached",
+                    keyword=keyword,
+                    dry_run=eff_dry_run,
+                    role_decision=role_decision,
+                    notes=notes + watch_cap_notes,
+                )
 
             mood_keywords = list(role_decision.mood_keywords) if role_decision is not None else []
             platform_pref = (
@@ -4366,6 +4577,8 @@ class ProactiveBrowseOrchestrator:
                     preferred_platform=platform_pref,
                     recent_up_count_24h=recent_up_counts.get(cand_up_mid, 0) if cand_up_mid else 0,
                     interest_profile=interest_profile,
+                    owner_taste_hints=owner_signals if not keyword.strip() else None,
+                    owner_taste_bias_weight=self._owner_taste_bias_weight(),
                 )
                 if not ok:
                     try:

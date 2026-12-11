@@ -161,9 +161,12 @@ def validate_cover_proxy_url(raw_url: str) -> tuple[str, str]:
 
 def _is_disallowed_ip(ip_str: str) -> bool:
     try:
-        ip_obj = ipaddress.ip_address(ip_str)
+        ip_obj = ipaddress.ip_address(str(ip_str or "").split("%", 1)[0])
     except ValueError:
         return True
+    mapped = getattr(ip_obj, "ipv4_mapped", None)
+    if mapped is not None:
+        ip_obj = mapped
     return bool(
         ip_obj.is_private
         or ip_obj.is_loopback
@@ -171,6 +174,7 @@ def _is_disallowed_ip(ip_str: str) -> bool:
         or ip_obj.is_multicast
         or ip_obj.is_reserved
         or ip_obj.is_unspecified
+        or not ip_obj.is_global
     )
 
 
@@ -197,25 +201,31 @@ async def verify_host_public_dns(hostname: str) -> None:
 
 
 def sniff_raster_image_mime(data: bytes, content_type_header: str = "") -> str:
-    """Validate and return a safe raster image MIME type, or `''` if unsupported/unsafe."""
+    """Validate and return a safe raster image MIME type, or `''` if unsupported/unsafe.
+
+    The returned MIME is ALWAYS derived from real magic bytes; a spoofed `Content-Type`
+    header (e.g. `image/png` on an SVG/HTML payload) is never trusted on its own.
+    """
     header_mime = (
         str(content_type_header or "").split(";", 1)[0].strip().lower()
     )
-    if header_mime == "image/jpg":
-        header_mime = "image/jpeg"
     if header_mime == "image/svg+xml" or "svg" in header_mime:
+        return ""
+    raw = bytes(data or b"")
+    head = raw[:256].lstrip(b"\xef\xbb\xbf\x00\t\r\n \x0b\x0c").lower()
+    if head.startswith(_MARKUP_PREFIXES):
         return ""
 
     sniffed = ""
-    if data.startswith(b"\xff\xd8\xff"):
+    if raw.startswith(b"\xff\xd8\xff"):
         sniffed = "image/jpeg"
-    elif data.startswith(b"\x89PNG\r\n\x1a\n"):
+    elif raw.startswith(b"\x89PNG\r\n\x1a\n"):
         sniffed = "image/png"
-    elif len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+    elif len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
         sniffed = "image/webp"
-    elif data.startswith((b"GIF87a", b"GIF89a")):
+    elif raw.startswith((b"GIF87a", b"GIF89a")):
         sniffed = "image/gif"
-    elif len(data) >= 12 and data[4:8] == b"ftyp" and data[8:12] in (
+    elif len(raw) >= 12 and raw[4:8] == b"ftyp" and raw[8:12] in (
         b"avif",
         b"avis",
         b"mif1",
@@ -224,9 +234,18 @@ def sniff_raster_image_mime(data: bytes, content_type_header: str = "") -> str:
 
     if sniffed in ALLOWED_IMAGE_MIMES:
         return sniffed
-    if header_mime in ALLOWED_IMAGE_MIMES:
-        return header_mime
     return ""
+
+
+_MARKUP_PREFIXES: tuple[bytes, ...] = (
+    b"<svg",
+    b"<?xml",
+    b"<html",
+    b"<!doctype",
+    b"<head",
+    b"<body",
+    b"<script",
+)
 
 
 def extract_bvid_from_item(item: Mapping[str, Any]) -> str:

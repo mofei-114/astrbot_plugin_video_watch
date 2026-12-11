@@ -550,7 +550,7 @@ async def test_main_v1_2_1_browser_hot_reload_rewatch_douyin_breakers_and_detach
     data_dir.mkdir(parents=True, exist_ok=True)
     main_mod = _load_main_with_stubs(monkeypatch, data_dir)
 
-    assert main_mod.PLUGIN_VERSION == "1.3.3"
+    assert main_mod.PLUGIN_VERSION == "1.4.0"
     # Timestamp parser edge cases
     assert main_mod._parse_segment_timestamp(30) == 30
     assert main_mod._parse_segment_timestamp("01:20") == 80

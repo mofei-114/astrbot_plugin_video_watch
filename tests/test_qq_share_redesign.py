@@ -838,7 +838,7 @@ def test_score_candidate_applies_mood_and_platform_preference() -> None:
 
 def test_main_py_retires_bilibili_dm_adapter_and_wires_role_gate() -> None:
     main_src = (PLUGIN_ROOT / "main.py").read_text(encoding="utf-8")
-    assert 'PLUGIN_VERSION = "1.3.3"' in main_src
+    assert 'PLUGIN_VERSION = "1.4.0"' in main_src
     assert "RoleBrowseGate" in main_src
     assert "RoleGateConfig" in main_src
     assert "self.role_gate" in main_src
@@ -982,7 +982,7 @@ async def test_video_watch_plugin_initialize_apply_config_and_terminate_lifecycl
 
     await plugin.initialize()
     try:
-        assert plugin.PLUGIN_VERSION == "1.3.3"
+        assert plugin.PLUGIN_VERSION == "1.4.0"
         assert plugin.role_gate is not None
         assert plugin.proactive is not None
         assert plugin.proactive.role_gate is plugin.role_gate

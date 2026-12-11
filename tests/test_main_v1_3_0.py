@@ -164,7 +164,7 @@ def test_build_watch_config_v1_3_0_all_14_fields_and_defaults(
     data_dir = tmp_path / "cfg_data"
     main_mod = _load_main_with_stubs(monkeypatch, data_dir)
 
-    assert main_mod.PLUGIN_VERSION == "1.3.3"
+    assert main_mod.PLUGIN_VERSION == "1.4.0"
 
     default_cfg = main_mod.build_watch_config({}, data_dir=data_dir)
     assert default_cfg.taste_provider_id == ""
@@ -523,7 +523,7 @@ def test_v1_3_0_marketplace_metadata_i18n_logo_and_readme_compliance() -> None:
     assert re.search(r"^name:\s*astrbot_plugin_video_watch\s*$", meta_text, re.MULTILINE)
     assert re.search(r"^display_name:\s*我会陪你刷视频\s*$", meta_text, re.MULTILINE)
     assert re.search(r"^author:\s*mofei-114\s*$", meta_text, re.MULTILINE)
-    assert re.search(r"^version:\s*1\.3\.3\s*$", meta_text, re.MULTILINE)
+    assert re.search(r"^version:\s*1\.4\.0\s*$", meta_text, re.MULTILINE)
     assert re.search(
         r"^repo:\s*https://github\.com/mofei-114/astrbot_plugin_video_watch\s*$",
         meta_text,
@@ -544,7 +544,7 @@ def test_v1_3_0_marketplace_metadata_i18n_logo_and_readme_compliance() -> None:
         parsed_meta = yaml.safe_load(meta_text)
         assert parsed_meta["name"] == "astrbot_plugin_video_watch"
         assert parsed_meta["display_name"] == "我会陪你刷视频"
-        assert parsed_meta["version"] == "1.3.3"
+        assert parsed_meta["version"] == "1.4.0"
         assert parsed_meta["category"] == "media"
         assert parsed_meta["social_link"] == "https://github.com/mofei-114"
         assert parsed_meta["links"]["issues"] == "https://github.com/mofei-114/astrbot_plugin_video_watch/issues"

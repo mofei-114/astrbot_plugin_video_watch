@@ -1035,7 +1035,7 @@
         ? "bge-m3"
         : (effectiveEmbId === "openai-emb-small" ? "text-embedding-3-small" : effectiveEmbId);
       return {
-        plugin_version: "1.3.3",
+        plugin_version: "1.4.0",
         ui: {
           theme: mockState.uiTheme,
         },
@@ -4685,7 +4685,7 @@
     const st = state.status;
     if (!st) return;
 
-    $("plugin-version").textContent = `v${st.plugin_version || "1.3.3"}`;
+    $("plugin-version").textContent = `v${st.plugin_version || "1.4.0"}`;
 
     // 1. Readiness Banner, Connection Pill & 4-KPI Strip
     const cl = st.checklist || {};

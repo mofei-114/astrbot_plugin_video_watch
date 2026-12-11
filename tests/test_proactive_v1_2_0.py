@@ -960,7 +960,7 @@ async def test_main_v1_2_0_tools_config_and_comment_interactor_lifecycle(
     data_dir.mkdir(parents=True, exist_ok=True)
     main_mod = _install_fake_astrbot_stubs(monkeypatch, data_dir)
 
-    assert main_mod.PLUGIN_VERSION == "1.3.3"
+    assert main_mod.PLUGIN_VERSION == "1.4.0"
 
     raw_cfg: dict[str, Any] = {
         "understanding": {

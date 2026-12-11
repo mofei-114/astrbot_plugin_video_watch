@@ -9,7 +9,7 @@
   <p>
     <a href="https://github.com/AstrBotDevs/AstrBot"><img src="https://img.shields.io/badge/AstrBot-%3E%3D4.27.2-blue" alt="AstrBot"></a>
     <a href="https://www.python.org/"><img src="https://img.shields.io/badge/Python-3.10%2B-3776AB" alt="Python"></a>
-    <a href="./metadata.yaml"><img src="https://img.shields.io/badge/Version-1.3.3-f472b6" alt="Version"></a>
+    <a href="./metadata.yaml"><img src="https://img.shields.io/badge/Version-1.4.0-f472b6" alt="Version"></a>
     <a href="https://github.com/menglimi/astrbot_plugin_private_companion"><img src="https://img.shields.io/badge/Tailored%20for-private__companion-4a7c50" alt="Tailored for private_companion"></a>
     <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-green.svg" alt="License: MIT"></a>
   </p>
@@ -33,6 +33,19 @@
    - 内置「我会陪你刷视频」可视化面板直接对齐 `private_companion` 的 **6 套同款主题**：日间 **庭院 / 晨雾 / 暮色 / 高对比** 与夜间 **夜读 / 深林**（支持顶栏一键切换、跟随系统，并在 AstrBot 沙箱内通过服务端持久化保存），保持一致的温暖排版与零技术术语的引导式大白话配置体验。
 4. **未安装 `private_companion` 亦可优雅独立运行**
    - 如果你尚未安装 `private_companion`，插件的所有被动看片注入、6 个对话工具（含全文记忆检索与片段回看）、可视化控制台以及独立兜底主动分享模式均可完整流畅运行，零报错、零强制依赖。
+
+### `v1.4.0` 重点更新
+
+- **B 站评论区真 `@` 分享与双视角防吞评**：支持在 B 站视频评论区直接 `@` 绑定主人分享好片，内置单次无重试防重复发评与「游客 + 登录双视角」评论可见性回检，精准识别并记录吞评状态。
+- **B 站收藏夹投喂池与可编辑人设兴趣画像**：支持填写 B 站收藏夹作为自主刷片投喂源，并在控制台直接编辑、AI 辅助生成角色兴趣画像，与主动挑片软调序协同生效。
+- **视频封面卡片墙与防 SSRF 封面代理**：历史已看记录升级为可视化封面卡片墙（含历史存量封面静默补齐）；内置严格官方 CDN 域名白名单 + 公网 DNS / 非公网 IP（含 CGNAT / IPv4-mapped）校验 + 真实光栅魔数嗅探的安全封面代理。
+- **抖音评论区 `@` / 回复互动与联网搜索复用**：基于单例共享浏览器新增抖音评论区通知监听与楼中楼回复（严格默认关闭、默认仅回复主人、独立日限额与最小回复间隔、验证码即熔断绝不绕过），与 B 站共享同一套评论区联网搜索与角色状态门禁。
+- **抖音三合一便捷登录、防复活退出与私信白名单**：支持网页扫码、一键推送二维码到 QQ 与应急凭证导入三种登录方式，退出登录彻底清理残留会话防自动复活，启动与状态面板支持在线验活；抖音私信同步支持三合一好友白名单与轮询失败指数退避降噪。
+- **首轮 VLM 喜好搭便车减半调用与关键帧 `_no_save`**：当品味复评模型与首轮看片模型一致且首轮已输出人格喜好与打分时，自动跳过冗余二轮复评调用；关键帧与临时视觉分片统一标记 `_no_save` 避免污染宿主持久化目录。
+- **长视频独立解析通道与 `-1` 无上限配额**：超阈值长视频可自动路由至专属低成本多模态模型通道；18 项每日/单轮配额上限统一支持填 `-1` 表示不设上限。
+- **评论 `@` / 待看免占每日额度与「主人推荐」低权重加权**：主人评论区 `@` 与待看清单观看默认不消耗每日刷片额度（仍准确统计 token），同步补齐口味表与陪伴记忆，并在自主挑片时以可配置温和权重留意主人推荐方向而不绑架角色本味。
+- **W3 活动回执精简防 `private_companion` 记忆污染**：拆分 W3 活动回执与 W2 观看记忆内容，W3 `checkpoint` 仅保留平台、标题、作者与来源元信息、严禁写入视频剧情摘要，W2 同步强化「第三方视频观看记录，非角色亲身经历」边界标识。
+- **B 站 RSA-OAEP 静默续期与国内接口代理隔离**：支持凭 `ac_time_value` 自动执行 RSA-OAEP Cookie 静默续期，同时确保国内视频接口与代理配置清晰隔离，避免代理异常拖垮直连体验。
 
 ### `v1.3.3` / `v1.3.2` / `v1.3.1` 重点更新
 

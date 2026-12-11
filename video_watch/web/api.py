@@ -1908,7 +1908,7 @@ class VideoWatchWebAPI:
 
         return _ok(
             {
-                "plugin_version": str(getattr(self.plugin, "PLUGIN_VERSION", "1.3.3")),
+                "plugin_version": str(getattr(self.plugin, "PLUGIN_VERSION", "1.4.0")),
                 "ui": {
                     "theme": ui_theme,
                 },

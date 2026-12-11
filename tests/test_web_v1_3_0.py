@@ -84,7 +84,7 @@ class _FakeContextV13:
 
 def _make_plugin(store: WatchStore, ctx: _FakeContextV13) -> Any:
     p = types.SimpleNamespace()
-    p.PLUGIN_VERSION = "1.3.3"
+    p.PLUGIN_VERSION = "1.4.0"
     p.context = ctx
     p.config = {
         "reactive": {"enable": True},
@@ -393,7 +393,7 @@ async def test_v1_3_0_all_9_new_routes_end_to_end(tmp_path: Path) -> None:
         req_holder["req"] = _FakeReq(username="admin")
         r_status = await api.api_status()
         assert r_status["status"] == "ok"
-        assert r_status["data"]["plugin_version"] == "1.3.3"
+        assert r_status["data"]["plugin_version"] == "1.4.0"
         mem = r_status["data"]["memory"]
         assert mem["topic_count"] == 1
         assert mem["archived_count"] == 1
@@ -520,11 +520,11 @@ def test_v1_3_0_dashboard_brand_themes_routes_and_static_parity() -> None:
     js = (DASHBOARD_DIR / "app.js").read_text(encoding="utf-8")
     schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
 
-    # 1. Brand rename 「我会陪你刷视频」 + v1.3.3 + local logo.png
+    # 1. Brand rename 「我会陪你刷视频」 + v1.4.0 + local logo.png
     assert "<title>我会陪你刷视频" in html
     assert '<h1 class="brand-title">我会陪你刷视频</h1>' in html
     assert 'src="./logo.png"' in html
-    assert ">v1.3.3<" in html
+    assert ">v1.4.0<" in html
     logo_bytes = (DASHBOARD_DIR / "logo.png").read_bytes()
     assert logo_bytes.startswith(b"\x89PNG\r\n\x1a\n"), "views/dashboard/logo.png must be a valid PNG"
 
@@ -952,8 +952,8 @@ def test_v1_3_1_dashboard_static_parity_and_smart_llm_slots() -> None:
     js = (DASHBOARD_DIR / "app.js").read_text(encoding="utf-8")
     schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
 
-    # 1. Version v1.3.3 + brand intact
-    assert ">v1.3.3<" in html
+    # 1. Version v1.4.0 + brand intact
+    assert ">v1.4.0<" in html
     assert '<h1 class="brand-title">我会陪你刷视频</h1>' in html
 
     # 2. All 5 new v1.3.1 LLM slot data-cfg keys exist in index.html & _conf_schema.json
@@ -1108,7 +1108,7 @@ async def test_v1_3_3_embedding_provider_discovery_config_and_search_forwarding(
         st_resp = await web_api.api_status()
         assert st_resp["status"] == "ok"
         sdata = st_resp["data"]
-        assert sdata["plugin_version"] == "1.3.3"
+        assert sdata["plugin_version"] == "1.4.0"
         assert sdata["memory"]["embedding_available"] is True
         assert sdata["memory"]["embedding_provider_id"] == ""
         assert sdata["memory"]["effective_embedding_provider_id"] == "openai-emb-small"

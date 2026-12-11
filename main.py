@@ -235,7 +235,7 @@ async def _maybe_await(value: Any) -> Any:
 
 PLUGIN_NAME = "astrbot_plugin_video_watch"
 LEGACY_PLUGIN_NAME = "astrbot_plugin_douyin_watch"
-PLUGIN_VERSION = "1.3.3"
+PLUGIN_VERSION = "1.4.0"
 
 
 def build_watch_config(

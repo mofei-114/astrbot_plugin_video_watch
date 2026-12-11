@@ -884,6 +884,15 @@ def _parse_bili_comments(payload: Mapping[str, Any], *, limit: int) -> list[Vide
     return comments
 
 
+def _format_error_detail(exc: BaseException | None) -> str:
+    """Format an exception with its class name so empty-message errors never render blank."""
+    if exc is None:
+        return "unknown error"
+    detail = str(exc).strip()
+    exc_type = type(exc).__name__
+    return f"{exc_type}: {detail}" if detail else exc_type
+
+
 class BilibiliHttpClient:
     """Pure-HTTP Bilibili video, opus, subtitle, danmaku, popular & search provider."""
 
@@ -1049,7 +1058,9 @@ class BilibiliHttpClient:
                     timeout=self.config.http_timeout_s,
                 )
             except httpx.HTTPError as exc:
-                last_err = BilibiliTransportError(f"Bilibili HTTP GET failed ({url}): {exc}")
+                last_err = BilibiliTransportError(
+                    f"Bilibili HTTP GET failed ({url}): {_format_error_detail(exc)}"
+                )
                 if attempt == 0:
                     continue
                 raise last_err from exc
@@ -1145,7 +1156,9 @@ class BilibiliHttpClient:
                 timeout=self.config.http_timeout_s,
             )
         except httpx.HTTPError as exc:
-            raise BilibiliTransportError(f"Bilibili HTTP POST failed ({url}): {exc}") from exc
+            raise BilibiliTransportError(
+                f"Bilibili HTTP POST failed ({url}): {_format_error_detail(exc)}"
+            ) from exc
 
         if resp.status_code == 412:
             cd = self.risk_gate.record_risk_hit(group)
@@ -1205,7 +1218,7 @@ class BilibiliHttpClient:
             )
         except httpx.HTTPError as exc:
             raise BilibiliTransportError(
-                f"Failed to resolve Bilibili short link {ref.raw_url}: {exc}"
+                f"Failed to resolve Bilibili short link {ref.raw_url}: {_format_error_detail(exc)}"
             ) from exc
 
         final_url = str(resp.url)
@@ -1241,7 +1254,9 @@ class BilibiliHttpClient:
             except NotFoundError:
                 raise
             except Exception as exc:
-                logger.debug("Opus fetch attempt failed (%s): %s", url, exc)
+                logger.debug(
+                    "Opus fetch attempt failed (%s): %s", url, _format_error_detail(exc)
+                )
 
         if data is None:
             raise NotFoundError(f"Bilibili opus/dynamic {opus_id} not found")
@@ -1324,7 +1339,9 @@ class BilibiliHttpClient:
                         tags.append(name)
             return tags
         except Exception as exc:
-            logger.debug("Bilibili tags fetch skipped for %s: %s", bvid, exc)
+            logger.debug(
+                "Bilibili tags fetch skipped for %s: %s", bvid, _format_error_detail(exc)
+            )
             return []
 
     async def _fetch_comments(self, aid: int, *, limit: int) -> list[VideoComment]:
@@ -1341,7 +1358,11 @@ class BilibiliHttpClient:
                 if parsed:
                     return parsed
         except Exception as exc:
-            logger.debug("Bilibili WBI reply fetch fell back for aid=%s: %s", aid, exc)
+            logger.debug(
+                "Bilibili WBI reply fetch fell back for aid=%s: %s",
+                aid,
+                _format_error_detail(exc),
+            )
 
         try:
             payload = await self._api_get(
@@ -1352,7 +1373,11 @@ class BilibiliHttpClient:
             if int(payload.get("code", -1)) == 0:
                 return _parse_bili_comments(payload, limit=limit)
         except Exception as exc:
-            logger.debug("Bilibili fallback reply fetch skipped for aid=%s: %s", aid, exc)
+            logger.debug(
+                "Bilibili fallback reply fetch skipped for aid=%s: %s",
+                aid,
+                _format_error_detail(exc),
+            )
         return []
 
     async def _fetch_subtitles(
@@ -1437,7 +1462,12 @@ class BilibiliHttpClient:
                 if lines:
                     return lines
         except Exception as exc:
-            logger.debug("Bilibili subtitle fetch skipped for aid=%s cid=%s: %s", aid, cid, exc)
+            logger.debug(
+                "Bilibili subtitle fetch skipped for aid=%s cid=%s: %s",
+                aid,
+                cid,
+                _format_error_detail(exc),
+            )
         return []
 
     async def _fetch_danmaku(self, cid: int, *, max_items: int = 350) -> list[str]:
@@ -1460,7 +1490,11 @@ class BilibiliHttpClient:
                 resp.content, max_items=max_items, deduplicate=False
             )
         except Exception as exc:
-            logger.debug("Bilibili danmaku fetch skipped for cid=%s: %s", cid, exc)
+            logger.debug(
+                "Bilibili danmaku fetch skipped for cid=%s: %s",
+                cid,
+                _format_error_detail(exc),
+            )
             return []
 
     async def _fetch_playurl_with_meta(
@@ -1502,7 +1536,12 @@ class BilibiliHttpClient:
                     video_codec = durl_codec or "avc"
                     break
             except Exception as exc:
-                logger.debug("Bilibili playurl qn=%s failed for %s: %s", qn, bvid, exc)
+                logger.debug(
+                    "Bilibili playurl qn=%s failed for %s: %s",
+                    qn,
+                    bvid,
+                    _format_error_detail(exc),
+                )
 
         if not lowbr_urls and not video_urls:
             try:
@@ -1528,7 +1567,11 @@ class BilibiliHttpClient:
                         estimated_bytes = dash_est
                         video_codec = dash_codec
             except Exception as exc:
-                logger.debug("Bilibili DASH playurl fallback failed for %s: %s", bvid, exc)
+                logger.debug(
+                    "Bilibili DASH playurl fallback failed for %s: %s",
+                    bvid,
+                    _format_error_detail(exc),
+                )
 
         return lowbr_urls, video_urls, dash_audio_urls, estimated_bytes, video_codec
 
@@ -1787,8 +1830,8 @@ class BilibiliHttpClient:
                 last_error = exc
 
         raise MediaDownloadError(
-            f"All Bilibili CDN download URLs failed: {last_error}"
-        )
+            f"All Bilibili CDN download URLs failed: {_format_error_detail(last_error)}"
+        ) from last_error
 
     def estimate_qq_video_feasibility(
         self,
@@ -1868,7 +1911,10 @@ class BilibiliHttpClient:
                     list(media.dash_audio_urls), aud_tmp, max_bytes=remaining
                 )
             except Exception as exc:
-                logger.debug("DASH audio download failed (%s); muxing video-only", exc)
+                logger.debug(
+                    "DASH audio download failed (%s); muxing video-only",
+                    _format_error_detail(exc),
+                )
                 aud_tmp.unlink(missing_ok=True)
 
             await mux_dash_streams(
@@ -1942,7 +1988,11 @@ class BilibiliHttpClient:
                 out_file.write_bytes(resp.content)
                 paths.append(out_file)
             except Exception as exc:
-                logger.debug("Failed to download Bilibili opus image %s: %s", url, exc)
+                logger.debug(
+                    "Failed to download Bilibili opus image %s: %s",
+                    url,
+                    _format_error_detail(exc),
+                )
         return paths
 
     # ------------------------------------------------------------------
@@ -1981,7 +2031,7 @@ class BilibiliHttpClient:
                     if len(topics) >= cap:
                         return topics
         except Exception as exc:
-            logger.debug("Bilibili WBI hot search fell back: %s", exc)
+            logger.debug("Bilibili WBI hot search fell back: %s", _format_error_detail(exc))
 
         try:
             payload = await self._api_get(BILI_HOT_SEARCH_FALLBACK_URL, signed=False)
@@ -2002,7 +2052,7 @@ class BilibiliHttpClient:
                 if len(topics) >= cap:
                     break
         except Exception as exc:
-            logger.debug("Bilibili fallback hot search failed: %s", exc)
+            logger.debug("Bilibili fallback hot search failed: %s", _format_error_detail(exc))
         return topics
 
     async def fetch_popular(
@@ -2489,7 +2539,12 @@ class BilibiliHttpClient:
             except RateLimitError:
                 raise
             except Exception as exc:
-                logger.debug("Bilibili newlist failed for %s(%s): %s", zone_name, rid, exc)
+                logger.debug(
+                    "Bilibili newlist failed for %s(%s): %s",
+                    zone_name,
+                    rid,
+                    _format_error_detail(exc),
+                )
 
             if not raw_items:
                 # Fallback: live all-site `/x/web-interface/ranking/v2?rid=0&type=all` filtered by zone.
@@ -2511,7 +2566,10 @@ class BilibiliHttpClient:
                     except RateLimitError:
                         raise
                     except Exception as exc:
-                        logger.debug("Bilibili all-site ranking/v2 fallback failed: %s", exc)
+                        logger.debug(
+                            "Bilibili all-site ranking/v2 fallback failed: %s",
+                            _format_error_detail(exc),
+                        )
 
                 for cand_item in all_site_ranking_cache:
                     mapped_zone = resolve_zone_name_from_tid(
@@ -2672,7 +2730,7 @@ class BilibiliHttpClient:
                 "Bilibili watch heartbeat skipped softly for aid=%s cid=%s: %s",
                 aid,
                 cid,
-                exc,
+                _format_error_detail(exc),
             )
             return False
 
@@ -2916,6 +2974,6 @@ class BilibiliHttpClient:
             return HealthStatus(
                 ok=False,
                 component="bilibili_http",
-                message=str(exc),
+                message=_format_error_detail(exc),
                 latency_ms=round(latency_ms, 1),
             )

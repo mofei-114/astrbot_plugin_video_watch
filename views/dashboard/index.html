@@ -1234,6 +1234,83 @@
           </div>
         </article>
 
+        <!-- 02b. 可编辑人设兴趣画像（手写 + 人设草案勾选追加） -->
+        <article class="card" id="card-interest-profile">
+          <div class="panel-heading">
+            <div class="section-title-wrap">
+              <span class="section-index">02b</span>
+              <div>
+                <div class="platform-name-row">
+                  <h2>可编辑人设兴趣画像</h2>
+                  <span id="interest-profile-count" class="mini-badge">0 条规则</span>
+                </div>
+                <p class="panel-sub">直观查看并手改她刷视频时的「多留意 / 少看避雷 / 探索种子」；支持一键从当前人设生成带依据的候选草案，勾选后追加且绝不覆盖手写项（软调序不硬滤）</p>
+              </div>
+            </div>
+            <div class="role-gate-actions">
+              <button id="btn-draft-interest-profile" type="button" class="btn btn-secondary btn-sm">从当前人设生成草案</button>
+              <button id="btn-save-interest-profile" type="button" class="btn btn-primary btn-sm">保存兴趣画像</button>
+            </div>
+          </div>
+
+          <div id="interest-profile-preview" class="taste-summary-bar" hidden></div>
+
+          <div id="interest-draft-panel" class="interest-draft-panel" hidden>
+            <div class="interest-draft-head">
+              <div>
+                <strong>人设兴趣候选草案</strong>
+                <p class="muted-text text-xs">勾选你想采纳的条目后点击「追加到画像」，原有手写条目会 100% 保留不被覆盖</p>
+              </div>
+              <div class="interest-draft-actions">
+                <button id="btn-cancel-interest-draft" type="button" class="btn btn-ghost btn-xs">取消</button>
+                <button id="btn-apply-interest-draft" type="button" class="btn btn-primary btn-xs">追加选中条目</button>
+              </div>
+            </div>
+            <div id="interest-draft-list" class="interest-draft-list"></div>
+          </div>
+
+          <div class="interest-buckets-grid">
+            <div class="interest-bucket-card" data-bucket-card="interests">
+              <div class="interest-bucket-head">
+                <strong>多留意（喜欢）</strong>
+                <span class="status-pill pill-success">软加权</span>
+              </div>
+              <div id="interest-list-interests" class="interest-entry-list"></div>
+              <div class="interest-add-row">
+                <input id="interest-input-interests" type="text" class="input input-sm" placeholder="添加喜欢的题材/风格，如：独立音乐">
+                <input id="interest-evidence-interests" type="text" class="input input-sm" placeholder="备注或依据（可选）">
+                <button type="button" class="btn btn-secondary btn-xs" data-add-bucket="interests">添加</button>
+              </div>
+            </div>
+
+            <div class="interest-bucket-card" data-bucket-card="dislikes">
+              <div class="interest-bucket-head">
+                <strong>少看（避雷）</strong>
+                <span class="status-pill pill-danger">软降权</span>
+              </div>
+              <div id="interest-list-dislikes" class="interest-entry-list"></div>
+              <div class="interest-add-row">
+                <input id="interest-input-dislikes" type="text" class="input input-sm" placeholder="添加不感冒的题材，如：吵闹标题党">
+                <input id="interest-evidence-dislikes" type="text" class="input input-sm" placeholder="备注或依据（可选）">
+                <button type="button" class="btn btn-secondary btn-xs" data-add-bucket="dislikes">添加</button>
+              </div>
+            </div>
+
+            <div class="interest-bucket-card" data-bucket-card="explore_seeds">
+              <div class="interest-bucket-head">
+                <strong>探索种子</strong>
+                <span class="status-pill pill-info">拓宽视野</span>
+              </div>
+              <div id="interest-list-explore_seeds" class="interest-entry-list"></div>
+              <div class="interest-add-row">
+                <input id="interest-input-explore_seeds" type="text" class="input input-sm" placeholder="添加想尝试的新领域，如：胶片摄影">
+                <input id="interest-evidence-explore_seeds" type="text" class="input input-sm" placeholder="备注或依据（可选）">
+                <button type="button" class="btn btn-secondary btn-xs" data-add-bucket="explore_seeds">添加</button>
+              </div>
+            </div>
+          </div>
+        </article>
+
         <!-- 03. 自动暂避的 UP 主（近 30 天） -->
         <article class="card">
           <div class="panel-heading">
@@ -1381,6 +1458,11 @@
               <div class="empty-state">正在读取评论区互动记录…</div>
             </div>
           </div>
+
+          <div id="ci-verify-wrap" style="margin-top: 14px;" hidden>
+            <div class="panel-sub" style="font-weight: 650; color: var(--ink-strong); margin-bottom: 8px;">评论可见性双视角复核记录（防吞评审计）</div>
+            <div id="ci-verify-list" class="ci-verify-list"></div>
+          </div>
         </article>
       </section>
 
@@ -1438,6 +1520,10 @@
               </div>
             </div>
             <div class="history-toolbar">
+              <div class="filter-pills" role="group" aria-label="视图模式">
+                <button type="button" class="filter-btn is-active" data-history-view="wall">封面墙</button>
+                <button type="button" class="filter-btn" data-history-view="list">紧凑列表</button>
+              </div>
               <div class="filter-pills" role="group" aria-label="按平台筛选">
                 <button type="button" class="filter-btn is-active" data-history-platform="all">全部</button>
                 <button type="button" class="filter-btn" data-history-platform="bilibili">哔哩哔哩</button>
@@ -1462,9 +1548,42 @@
             </div>
           </div>
 
+          <div class="history-wall-filters" aria-label="卡片墙多维筛选">
+            <select id="history-filter-state" class="select select-sm" aria-label="按状态筛选">
+              <option value="all" selected>全部状态</option>
+              <option value="watched">已看完</option>
+              <option value="shared">已分享</option>
+              <option value="failed">失败待重试</option>
+              <option value="skipped">已跳过</option>
+            </select>
+            <select id="history-filter-affinity" class="select select-sm" aria-label="按喜好筛选">
+              <option value="all" selected>全部喜好</option>
+              <option value="love">超爱</option>
+              <option value="like">喜欢</option>
+              <option value="neutral">一般</option>
+              <option value="dislike">不感冒</option>
+            </select>
+            <select id="history-filter-source" class="select select-sm" aria-label="按来源筛选">
+              <option value="all" selected>全部来源</option>
+              <option value="fav">收藏夹投喂</option>
+              <option value="rcmd">首页推荐</option>
+              <option value="popular">热门榜</option>
+              <option value="zones">中文分区</option>
+              <option value="frequent_up">常看 UP</option>
+              <option value="reactive">聊天发来</option>
+              <option value="watchlist">待看备忘录</option>
+            </select>
+            <select id="history-filter-score" class="select select-sm" aria-label="按分数筛选">
+              <option value="all" selected>全部分数</option>
+              <option value="high">高分（≥ 8.0）</option>
+              <option value="mid">中等（6.0 ~ 7.9）</option>
+              <option value="low">偏低（&lt; 6.0）</option>
+            </select>
+          </div>
+
           <div id="history-search-meta" class="history-search-meta" hidden></div>
 
-          <div id="history-list" class="history-grid">
+          <div id="history-list" class="history-wall-grid">
             <div class="empty-state">正在读取历史记录…</div>
           </div>
 
@@ -2754,6 +2873,72 @@
                   </div>
                   <small class="field-hint">默认 0.2 = 约 20% 探索新分区或新 UP 主，避免越刷越窄；填 0 则只看熟悉口味。</small>
                 </label>
+                <label class="field">
+                  <span class="field-label">B 站收藏夹投喂池（收藏夹 ID 或链接，逗号/换行分隔）</span>
+                  <input type="text" class="input" placeholder="例如：1234567890 或 https://space.bilibili.com/.../favlist?fid=1234567890" data-cfg="proactive.bili_fav_folder_ids" data-type="list">
+                  <small class="field-hint">把想安利给她的视频随手收进公开/可访问的收藏夹，她空闲刷 B 站时会优先从中挑片看并自动跳过失效视频。</small>
+                </label>
+              </div>
+            </article>
+
+            <!-- 02b. 评论区真 @ 主人分享与双视角防吞评复核 -->
+            <article class="card settings-section">
+              <div class="panel-heading">
+                <div class="section-title-wrap">
+                  <span class="section-index">02b</span>
+                  <div>
+                    <h3>B 站评论区真 @ 主人分享 &amp; 防吞评复核</h3>
+                    <p class="panel-sub">高分 B 站视频可在评论区真实 @ 提醒主人（零重试防重发、严格受状态门禁与每日硬上限约束）</p>
+                  </div>
+                </div>
+              </div>
+
+              <div class="settings-grid">
+                <label class="toggle-row">
+                  <span class="toggle-copy">
+                    <strong>高分 B 站视频评论区真 @ 主人分享</strong>
+                    <small>
+                      <span class="hint-line hint-on"><em>打开后：</em>自主刷到达到下方最低评分的 B 站视频时，用小号在评论区真 @ 主人分享</span>
+                      <span class="hint-line hint-off"><em>关闭后：</em>默认关闭，仅通过 QQ / 私信渠道分享，不在评论区主动发评</span>
+                    </small>
+                  </span>
+                  <span class="switch"><input type="checkbox" data-cfg="proactive.enable_bili_comment_at_share"><span class="switch-track"><span class="switch-thumb"></span></span></span>
+                </label>
+                <label class="toggle-row">
+                  <span class="toggle-copy">
+                    <strong>发评后两时点双视角防吞评复核</strong>
+                    <small>
+                      <span class="hint-line hint-on"><em>打开后：</em>发评后约 35 秒与 10 分钟通过游客匿名视角 + 登录双视角检测是否仅自己可见</span>
+                      <span class="hint-line hint-off"><em>关闭后：</em>发评后不做可见性二次核验</span>
+                    </small>
+                  </span>
+                  <span class="switch"><input type="checkbox" data-cfg="proactive.bili_comment_verify_enabled"><span class="switch-track"><span class="switch-thumb"></span></span></span>
+                </label>
+              </div>
+
+              <div class="grid-4 settings-fields-row">
+                <label class="field">
+                  <span class="field-label">主人 B 站 UID</span>
+                  <input type="text" class="input" placeholder="纯数字 UID" data-cfg="proactive.bili_comment_at_owner_mid">
+                </label>
+                <label class="field">
+                  <span class="field-label">主人精确 B 站昵称</span>
+                  <input type="text" class="input" placeholder="与主页昵称一字不差" data-cfg="proactive.bili_comment_at_owner_name">
+                </label>
+                <label class="field">
+                  <span class="field-label">触发最低评分</span>
+                  <div class="input-unit-wrap">
+                    <input type="number" class="input" step="0.1" min="1" max="10" data-cfg="proactive.bili_comment_at_min_score" data-type="float">
+                    <span class="input-unit">分</span>
+                  </div>
+                </label>
+                <label class="field">
+                  <span class="field-label">每日主动 @ 硬上限</span>
+                  <div class="input-unit-wrap">
+                    <input type="number" class="input" min="-1" max="20" data-cfg="proactive.bili_comment_at_daily_limit" data-type="int">
+                    <span class="input-unit">条</span>
+                  </div>
+                </label>
               </div>
             </article>
 
@@ -3241,6 +3426,18 @@
           <button id="btn-confirm-cancel" type="button" class="btn btn-ghost btn-sm">取消</button>
           <button id="btn-confirm-ok" type="button" class="btn btn-danger btn-sm">确认</button>
         </div>
+      </div>
+    </div>
+
+    <!-- ==================== 历史视频详情抽屉弹窗 ==================== -->
+    <div id="history-detail-modal" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="history-detail-title">
+      <div class="modal-dialog detail-modal-dialog">
+        <div class="modal-header">
+          <h3 id="history-detail-title">视频观看详情</h3>
+          <button id="btn-close-detail-modal" type="button" class="icon-close-btn" aria-label="关闭详情">✕</button>
+        </div>
+        <div id="history-detail-body" class="modal-body"></div>
+        <div class="modal-footer" id="history-detail-footer"></div>
       </div>
     </div>
 

@@ -31,6 +31,7 @@ from .models import (
     make_media_key,
     normalize_persona_affinity,
 )
+from .web.cover_helper import normalize_cover_url
 
 RETRY_BACKOFF_SECONDS: tuple[int, ...] = (3_600, 21_600, 86_400)  # 1h, 6h, 24h
 MAX_RETRY_ATTEMPTS: int = 3
@@ -262,6 +263,25 @@ CREATE TABLE IF NOT EXISTS ui_preferences (
     value TEXT NOT NULL DEFAULT '',
     updated_at REAL NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS comment_verifications (
+    rpid INTEGER PRIMARY KEY,
+    oid INTEGER NOT NULL DEFAULT 0,
+    reply_type INTEGER NOT NULL DEFAULT 1,
+    bvid TEXT NOT NULL DEFAULT '',
+    owner_mid TEXT NOT NULL DEFAULT '',
+    at_verified INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'pending',
+    checkpoint1_status TEXT NOT NULL DEFAULT '',
+    checkpoint2_status TEXT NOT NULL DEFAULT '',
+    anon_found INTEGER NOT NULL DEFAULT 0,
+    auth_found INTEGER NOT NULL DEFAULT 0,
+    note TEXT NOT NULL DEFAULT '',
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_comment_verifications_created
+    ON comment_verifications (created_at DESC);
 """
 
 _POST_MIGRATION_INDEX_SQL = """
@@ -281,6 +301,7 @@ _VIDEOS_MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
     ("share_count", "INTEGER NOT NULL DEFAULT 0"),
     ("last_accessed_at", "REAL"),
     ("digest_embedding", "BLOB"),
+    ("cover_url", "TEXT NOT NULL DEFAULT ''"),
 )
 
 _WATCHLIST_MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
@@ -1121,9 +1142,11 @@ class WatchStore:
         title: str = "",
         desc: str = "",
         share_url: str = "",
+        cover_url: str = "",
     ) -> bool:
         mkey, plat, mid = _split_media_key(media_key_or_id, platform)
         now = self._clock()
+        clean_cover = normalize_cover_url(str(cover_url or ""))
         async with self._lock:
             conn = self._require_conn()
             async with conn.execute(
@@ -1132,8 +1155,8 @@ class WatchStore:
                     media_key, platform, media_id, state, media_type, source_channel,
                     content_hash, author_id, author_name, title, desc, share_url,
                     mode_used, digest_json, last_error, attempts,
-                    next_retry_at, shared_at, created_at, updated_at
-                ) VALUES (?, ?, ?, 'discovered', ?, ?, ?, ?, ?, ?, ?, ?, '', NULL, '', 0, NULL, NULL, ?, ?)
+                    next_retry_at, shared_at, created_at, updated_at, cover_url
+                ) VALUES (?, ?, ?, 'discovered', ?, ?, ?, ?, ?, ?, ?, ?, '', NULL, '', 0, NULL, NULL, ?, ?, ?)
                 """,
                 (
                     mkey,
@@ -1149,9 +1172,21 @@ class WatchStore:
                     share_url,
                     now,
                     now,
+                    clean_cover,
                 ),
             ) as cur:
                 _rowcount = int(cur.rowcount or 0)
+            if _rowcount == 0 and clean_cover:
+                async with conn.execute(
+                    """
+                    UPDATE videos
+                    SET cover_url = ?
+                    WHERE media_key = ?
+                      AND (cover_url IS NULL OR cover_url = '')
+                    """,
+                    (clean_cover, mkey),
+                ):
+                    pass
             await conn.commit()
             return _rowcount > 0
 
@@ -1168,12 +1203,14 @@ class WatchStore:
         author_id: str = "",
         keep_rejected: bool = False,
         reject_reason: str = "",
+        cover_url: str = "",
     ) -> bool:
         mkey, plat, mid = _split_media_key(
             media_key_or_id, platform or digest.platform
         )
         now = self._clock()
         eff_author_id = str(author_id or getattr(digest, "up_mid", "") or "").strip()
+        eff_cover_url = normalize_cover_url(str(cover_url or getattr(digest, "cover_url", "") or ""))
         effective_hash = content_hash or make_content_hash(
             digest.author_name,
             digest.title_or_desc,
@@ -1279,8 +1316,8 @@ class WatchStore:
                     mode_used, digest_json, last_error, attempts,
                     next_retry_at, shared_at, created_at, updated_at,
                     digest_checked_at, digest_version, importance, pinned, share_count,
-                    last_accessed_at
-                ) VALUES (?, ?, ?, 'watched', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', 0, NULL, NULL, ?, ?, ?, ?, ?, 0, 0, ?)
+                    last_accessed_at, cover_url
+                ) VALUES (?, ?, ?, 'watched', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', 0, NULL, NULL, ?, ?, ?, ?, ?, 0, 0, ?, ?)
                 ON CONFLICT(media_key) DO UPDATE SET
                     state = CASE WHEN videos.state = 'shared' THEN 'shared' ELSE 'watched' END,
                     media_type = excluded.media_type,
@@ -1299,7 +1336,8 @@ class WatchStore:
                     digest_checked_at = COALESCE(excluded.digest_checked_at, videos.digest_checked_at),
                     digest_version = MAX(videos.digest_version, excluded.digest_version),
                     importance = excluded.importance,
-                    last_accessed_at = excluded.last_accessed_at
+                    last_accessed_at = excluded.last_accessed_at,
+                    cover_url = CASE WHEN excluded.cover_url != '' THEN excluded.cover_url ELSE videos.cover_url END
                 """,
                 (
                     mkey,
@@ -1321,6 +1359,7 @@ class WatchStore:
                     eff_ver,
                     importance,
                     now,
+                    eff_cover_url,
                 ),
             ):
                 pass
@@ -1494,6 +1533,34 @@ class WatchStore:
                 )
             await conn.commit()
 
+    async def update_cover_url(
+        self,
+        media_key_or_id: str,
+        cover_url: str,
+        *,
+        platform: str | None = None,
+    ) -> bool:
+        """Persist a normalized cover URL onto an existing video row without bumping `updated_at`."""
+        clean_cover = normalize_cover_url(cover_url)
+        if not clean_cover:
+            return False
+        mkey, _plat, _mid = _split_media_key(media_key_or_id, platform)
+        async with self._lock:
+            conn = self._require_conn()
+            async with conn.execute(
+                """
+                UPDATE videos
+                SET cover_url = ?
+                WHERE media_key = ?
+                  AND (cover_url IS NULL OR cover_url = '' OR cover_url != ?)
+                """,
+                (clean_cover, mkey, clean_cover),
+            ) as cur:
+                updated = int(cur.rowcount or 0) > 0
+            if updated:
+                await conn.commit()
+        return updated
+
     async def mark_skipped(
         self,
         media_key_or_id: str,
@@ -1504,9 +1571,11 @@ class WatchStore:
         source_channel: str = "",
         content_hash: str = "",
         desc: str = "",
+        cover_url: str = "",
     ) -> None:
         mkey, plat, mid = _split_media_key(media_key_or_id, platform)
         now = self._clock()
+        clean_cover = normalize_cover_url(str(cover_url or ""))
         async with self._lock:
             conn = self._require_conn()
             async with conn.execute(
@@ -1515,13 +1584,14 @@ class WatchStore:
                     media_key, platform, media_id, state, media_type, source_channel,
                     content_hash, author_id, author_name, title, desc, share_url,
                     mode_used, digest_json, last_error, attempts,
-                    next_retry_at, shared_at, created_at, updated_at
-                ) VALUES (?, ?, ?, 'skipped', ?, ?, ?, '', '', ?, ?, '', '', NULL, ?, 0, NULL, NULL, ?, ?)
+                    next_retry_at, shared_at, created_at, updated_at, cover_url
+                ) VALUES (?, ?, ?, 'skipped', ?, ?, ?, '', '', ?, ?, '', '', NULL, ?, 0, NULL, NULL, ?, ?, ?)
                 ON CONFLICT(media_key) DO UPDATE SET
                     state = 'skipped',
                     last_error = excluded.last_error,
                     next_retry_at = NULL,
-                    updated_at = excluded.updated_at
+                    updated_at = excluded.updated_at,
+                    cover_url = CASE WHEN excluded.cover_url != '' THEN excluded.cover_url ELSE videos.cover_url END
                 """,
                 (
                     mkey,
@@ -1535,6 +1605,7 @@ class WatchStore:
                     reason[:500],
                     now,
                     now,
+                    clean_cover,
                 ),
             ):
                 pass
@@ -1549,9 +1620,11 @@ class WatchStore:
         max_attempts: int = MAX_RETRY_ATTEMPTS,
         media_type: str = "video",
         source_channel: str = "",
+        cover_url: str = "",
     ) -> tuple[int, float | None, bool]:
         mkey, plat, mid = _split_media_key(media_key_or_id, platform)
         now = self._clock()
+        clean_cover = normalize_cover_url(str(cover_url or ""))
         async with self._lock:
             conn = self._require_conn()
             async with conn.execute(
@@ -1574,14 +1647,15 @@ class WatchStore:
                     media_key, platform, media_id, state, media_type, source_channel,
                     content_hash, author_id, author_name, title, desc, share_url,
                     mode_used, digest_json, last_error, attempts,
-                    next_retry_at, shared_at, created_at, updated_at
-                ) VALUES (?, ?, ?, 'failed', ?, ?, '', '', '', '', '', '', '', NULL, ?, ?, ?, NULL, ?, ?)
+                    next_retry_at, shared_at, created_at, updated_at, cover_url
+                ) VALUES (?, ?, ?, 'failed', ?, ?, '', '', '', '', '', '', '', NULL, ?, ?, ?, NULL, ?, ?, ?)
                 ON CONFLICT(media_key) DO UPDATE SET
                     state = 'failed',
                     last_error = excluded.last_error,
                     attempts = excluded.attempts,
                     next_retry_at = excluded.next_retry_at,
-                    updated_at = excluded.updated_at
+                    updated_at = excluded.updated_at,
+                    cover_url = CASE WHEN excluded.cover_url != '' THEN excluded.cover_url ELSE videos.cover_url END
                 """,
                 (
                     mkey,
@@ -1594,6 +1668,7 @@ class WatchStore:
                     next_retry_at,
                     now,
                     now,
+                    clean_cover,
                 ),
             ):
                 pass
@@ -1669,23 +1744,53 @@ class WatchStore:
         platform: str | None = None,
         limit: int = 30,
         order_by: Literal["recent", "ranked"] = "recent",
+        state: str | None = None,
+        affinity: str | None = None,
+        source: str | None = None,
+        min_score: float | None = None,
+        max_score: float | None = None,
     ) -> list[dict[str, Any]]:
-        """Return enriched Visual Dashboard history cards (watched/shared/failed/skipped)."""
+        """Return enriched Visual Dashboard history cards (supports cover wall & filters)."""
         eff_order: Literal["ranked", "recent"] = (
             "ranked" if str(order_by or "recent").strip().lower() == "ranked" else "recent"
         )
-        rows = await self.list_videos(platform=platform, limit=limit, order_by=eff_order)
+        has_post_filter = any(
+            x is not None and str(x).strip() != ""
+            for x in (state, affinity, source, min_score, max_score)
+        )
+        fetch_limit = min(1000, max(limit * 4, 200)) if has_post_filter else limit
+        state_filter = (
+            str(state).strip().lower()
+            if state and str(state).strip().lower() in ("discovered", "watched", "shared", "skipped", "failed")
+            else None
+        )
+        rows = await self.list_videos(
+            platform=platform,
+            state=state_filter,  # type: ignore[arg-type]
+            limit=fetch_limit,
+            order_by=eff_order,
+        )
+        eff_aff = normalize_persona_affinity(affinity) if affinity else ""
+        eff_src = str(source or "").strip().lower()
         items: list[dict[str, Any]] = []
         for row in rows:
             summary = ""
             impression = ""
             taste_reason = ""
+            persona_affinity = ""
+            tname = ""
+            duration_s = 0.0
+            timeline: list[dict[str, Any]] = []
+            visual_highlights: list[str] = []
+            spoken_points: list[str] = []
+            tags: list[str] = []
             self_score: float | None = None
             author = str(row.get("author_name") or "")
             title = str(row.get("title") or row.get("desc") or "")
             share_url = str(row.get("share_url") or "")
             mode_used = str(row.get("mode_used") or "")
-            duration_s = 0.0
+            cover_url = str(row.get("cover_url") or "")
+            source_channel = str(row.get("source_channel") or "")
             digest_raw = row.get("digest_json")
             if digest_raw:
                 try:
@@ -1694,6 +1799,16 @@ class WatchStore:
                         summary = str(d_obj.get("summary") or "")
                         impression = str(d_obj.get("impression") or "")
                         taste_reason = str(d_obj.get("taste_reason") or "")
+                        persona_affinity = normalize_persona_affinity(d_obj.get("persona_affinity"))
+                        tname = str(d_obj.get("tname") or "")
+                        if isinstance(d_obj.get("timeline"), list):
+                            timeline = [e for e in d_obj["timeline"][:10] if isinstance(e, dict)]
+                        if isinstance(d_obj.get("visual_highlights"), list):
+                            visual_highlights = [str(v) for v in d_obj["visual_highlights"][:8] if str(v).strip()]
+                        if isinstance(d_obj.get("spoken_points"), list):
+                            spoken_points = [str(v) for v in d_obj["spoken_points"][:8] if str(v).strip()]
+                        if isinstance(d_obj.get("tags"), list):
+                            tags = [str(v) for v in d_obj["tags"][:8] if str(v).strip()]
                         if d_obj.get("self_score") is not None:
                             try:
                                 self_score = float(d_obj["self_score"])
@@ -1710,8 +1825,27 @@ class WatchStore:
                         title = title or str(d_obj.get("title_or_desc") or "")
                         share_url = share_url or str(d_obj.get("share_url") or "")
                         mode_used = mode_used or str(d_obj.get("mode_used") or "")
+                        cover_url = cover_url or str(d_obj.get("cover_url") or "")
+                        source_channel = source_channel or str(d_obj.get("source_tag") or "")
                 except json.JSONDecodeError:
                     pass
+
+            if eff_aff and persona_affinity != eff_aff:
+                continue
+            if eff_src and eff_src != "all":
+                src_low = source_channel.lower()
+                if eff_src == "fav":
+                    if "fav" not in src_low:
+                        continue
+                elif eff_src not in src_low:
+                    continue
+            if min_score is not None:
+                if self_score is None or self_score < float(min_score):
+                    continue
+            if max_score is not None:
+                if self_score is None or self_score > float(max_score):
+                    continue
+
             items.append(
                 {
                     "media_key": str(row["media_key"]),
@@ -1724,6 +1858,14 @@ class WatchStore:
                     "impression": impression,
                     "self_score": self_score,
                     "taste_reason": taste_reason,
+                    "persona_affinity": persona_affinity,
+                    "cover_url": normalize_cover_url(cover_url),
+                    "source_channel": source_channel,
+                    "tname": tname,
+                    "timeline": timeline,
+                    "visual_highlights": visual_highlights,
+                    "spoken_points": spoken_points,
+                    "tags": tags,
                     "state": str(row["state"]),
                     "mode_used": mode_used,
                     "share_url": share_url,
@@ -1741,6 +1883,8 @@ class WatchStore:
                     "updated_at": float(row["updated_at"]),
                 }
             )
+            if len(items) >= max(1, int(limit)):
+                break
         return items
 
     async def list_retryable_videos(
@@ -3342,16 +3486,27 @@ class WatchStore:
         score: float,
         match_backend: str,
     ) -> dict[str, Any]:
+        row_keys = set(row.keys()) if hasattr(row, "keys") else set()
         title = str(row["title"] or row["desc"] or "")
         author = str(row["author_name"] or "")
         share_url = str(row["share_url"] or "")
+        mode_used = str(row["mode_used"] or "") if "mode_used" in row_keys else ""
+        cover_url = str(row["cover_url"] or "") if "cover_url" in row_keys else ""
+        source_channel = str(row["source_channel"] or "") if "source_channel" in row_keys else ""
+        last_error = str(row["last_error"] or "") if "last_error" in row_keys else ""
         summary = ""
         impression = ""
         taste_reason = ""
+        persona_affinity = ""
+        tname = ""
+        duration_s = 0.0
         self_score: float | None = None
         duration_s = 0.0
         tags: list[str] = []
         notable_comments: list[str] = []
+        timeline: list[dict[str, Any]] = []
+        visual_highlights: list[str] = []
+        spoken_points: list[str] = []
 
         raw_d = row["digest_json"]
         if raw_d:
@@ -3361,9 +3516,18 @@ class WatchStore:
                     title = title or str(d_obj.get("title_or_desc") or "")
                     author = author or str(d_obj.get("author_name") or "")
                     share_url = share_url or str(d_obj.get("share_url") or "")
+                    mode_used = mode_used or str(d_obj.get("mode_used") or "")
+                    cover_url = cover_url or str(d_obj.get("cover_url") or "")
+                    source_channel = source_channel or str(d_obj.get("source_tag") or "")
                     summary = str(d_obj.get("summary") or "")
                     impression = str(d_obj.get("impression") or "")
                     taste_reason = str(d_obj.get("taste_reason") or "")
+                    persona_affinity = normalize_persona_affinity(d_obj.get("persona_affinity"))
+                    tname = str(d_obj.get("tname") or "")
+                    try:
+                        duration_s = max(0.0, float(d_obj.get("duration_s") or 0.0))
+                    except (TypeError, ValueError):
+                        duration_s = 0.0
                     if d_obj.get("self_score") is not None:
                         try:
                             self_score = float(d_obj["self_score"])
@@ -3380,6 +3544,12 @@ class WatchStore:
                         tags = [str(t) for t in d_obj["tags"] if t]
                     if isinstance(d_obj.get("notable_comments"), list):
                         notable_comments = [str(c) for c in d_obj["notable_comments"] if c]
+                    if isinstance(d_obj.get("timeline"), list):
+                        timeline = [e for e in d_obj["timeline"][:10] if isinstance(e, dict)]
+                    if isinstance(d_obj.get("visual_highlights"), list):
+                        visual_highlights = [str(v) for v in d_obj["visual_highlights"][:8] if str(v).strip()]
+                    if isinstance(d_obj.get("spoken_points"), list):
+                        spoken_points = [str(v) for v in d_obj["spoken_points"][:8] if str(v).strip()]
             except (json.JSONDecodeError, TypeError, ValueError):
                 pass
 
@@ -3389,17 +3559,29 @@ class WatchStore:
             "media_id": str(row["media_id"]),
             "state": str(row["state"]),
             "title": title,
+            "author": author,
             "author_name": author,
             "duration_s": duration_s,
             "share_url": share_url,
+            "cover_url": normalize_cover_url(cover_url),
+            "source_channel": source_channel,
+            "mode_used": mode_used,
             "summary": summary,
             "impression": impression,
             "tags": tags,
             "notable_comments": notable_comments,
+            "timeline": timeline,
+            "visual_highlights": visual_highlights,
+            "spoken_points": spoken_points,
             "self_score": self_score,
             "taste_reason": taste_reason,
+            "persona_affinity": persona_affinity,
+            "tname": tname,
+            "duration_s": duration_s,
+            "last_error": last_error,
             "importance": float(row["importance"] or 0.0),
             "pinned": bool(row["pinned"] or 0),
+            "share_count": int(row["share_count"] or 0) if "share_count" in row_keys else 0,
             "digest_version": int(row["digest_version"] or 1),
             "digest_checked_at": (
                 float(row["digest_checked_at"])
@@ -3681,6 +3863,7 @@ class WatchStore:
         platform: str | None = None,
         content_hash: str = "",
         author_id: str = "",
+        cover_url: str = "",
     ) -> dict[str, Any]:
         """Atomically persist a refreshed digest: preserves `created_at`, bumps `digest_version`, sets `digest_checked_at`.
 
@@ -3724,6 +3907,9 @@ class WatchStore:
             digest_json = digest.to_json()
 
             eff_author_id = str(author_id or getattr(digest, "up_mid", "") or "").strip()
+            eff_cover_url = normalize_cover_url(
+                str(cover_url or getattr(digest, "cover_url", "") or "")
+            )
             effective_hash = content_hash or make_content_hash(
                 digest.author_name, digest.title_or_desc, author_id=eff_author_id
             )
@@ -3749,6 +3935,7 @@ class WatchStore:
                         title = CASE WHEN ? != '' THEN ? ELSE title END,
                         desc = CASE WHEN ? != '' THEN ? ELSE desc END,
                         share_url = CASE WHEN ? != '' THEN ? ELSE share_url END,
+                        cover_url = CASE WHEN ? != '' THEN ? ELSE cover_url END,
                         mode_used = ?,
                         digest_json = ?,
                         last_error = '',
@@ -3773,6 +3960,8 @@ class WatchStore:
                         digest.title_or_desc[:500],
                         digest.share_url,
                         digest.share_url,
+                        eff_cover_url,
+                        eff_cover_url,
                         digest.mode_used,
                         digest_json,
                         new_version,
@@ -3792,8 +3981,8 @@ class WatchStore:
                         mode_used, digest_json, last_error, attempts,
                         next_retry_at, shared_at, created_at, updated_at,
                         digest_checked_at, digest_version, importance, pinned, share_count,
-                        last_accessed_at
-                    ) VALUES (?, ?, ?, 'watched', ?, 'refresh', ?, ?, ?, ?, ?, ?, ?, ?, '', 0, NULL, NULL, ?, ?, ?, ?, ?, 0, 0, ?)
+                        last_accessed_at, cover_url
+                    ) VALUES (?, ?, ?, 'watched', ?, 'refresh', ?, ?, ?, ?, ?, ?, ?, ?, '', 0, NULL, NULL, ?, ?, ?, ?, ?, 0, 0, ?, ?)
                     """,
                     (
                         mkey,
@@ -3814,6 +4003,7 @@ class WatchStore:
                         new_version,
                         importance,
                         now,
+                        eff_cover_url,
                     ),
                 ):
                     pass
@@ -4159,3 +4349,144 @@ class WatchStore:
                 pass
             await conn.commit()
         return clean_val
+
+    # ------------------------------------------------------------------
+    # Editable Persona Interest Profile Persistence
+    # ------------------------------------------------------------------
+
+    async def get_interest_profile(self) -> dict[str, Any]:
+        """Load the persisted editable persona-driven interest profile dict."""
+        raw = await self.get_ui_pref("interest_profile_v1", "")
+        if not raw:
+            return {
+                "interests": [],
+                "dislikes": [],
+                "explore_seeds": [],
+                "persona_name": "",
+                "updated_at": 0.0,
+            }
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, Mapping):
+                return dict(parsed)
+        except json.JSONDecodeError:
+            pass
+        return {
+            "interests": [],
+            "dislikes": [],
+            "explore_seeds": [],
+            "persona_name": "",
+            "updated_at": 0.0,
+        }
+
+    async def save_interest_profile(self, profile: Mapping[str, Any]) -> dict[str, Any]:
+        """Persist the editable persona-driven interest profile atomically."""
+        payload = dict(profile)
+        payload["updated_at"] = float(payload.get("updated_at") or self._clock())
+        await self.set_ui_pref(
+            "interest_profile_v1",
+            json.dumps(payload, ensure_ascii=False),
+        )
+        return payload
+
+    # ------------------------------------------------------------------
+    # Bilibili Comment Visibility Verification Audit
+    # ------------------------------------------------------------------
+
+    async def upsert_comment_verification(self, record: Mapping[str, Any]) -> None:
+        """Persist or update a two-checkpoint Bilibili comment visibility audit row."""
+        rpid = int(record.get("rpid") or 0)
+        if rpid <= 0:
+            return
+        now = self._clock()
+        async with self._lock:
+            conn = self._require_conn()
+            async with conn.execute(
+                """
+                INSERT INTO comment_verifications (
+                    rpid, oid, reply_type, bvid, owner_mid, at_verified,
+                    status, checkpoint1_status, checkpoint2_status,
+                    anon_found, auth_found, note, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(rpid) DO UPDATE SET
+                    status = excluded.status,
+                    checkpoint1_status = CASE WHEN excluded.checkpoint1_status != '' THEN excluded.checkpoint1_status ELSE comment_verifications.checkpoint1_status END,
+                    checkpoint2_status = CASE WHEN excluded.checkpoint2_status != '' THEN excluded.checkpoint2_status ELSE comment_verifications.checkpoint2_status END,
+                    anon_found = excluded.anon_found,
+                    auth_found = excluded.auth_found,
+                    note = excluded.note,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    rpid,
+                    int(record.get("oid") or 0),
+                    int(record.get("reply_type") or 1),
+                    str(record.get("bvid") or "")[:32],
+                    str(record.get("owner_mid") or "")[:32],
+                    1 if record.get("at_verified") else 0,
+                    str(record.get("status") or "pending")[:32],
+                    str(record.get("checkpoint1_status") or "")[:32],
+                    str(record.get("checkpoint2_status") or "")[:32],
+                    1 if record.get("anon_found") else 0,
+                    1 if record.get("auth_found") else 0,
+                    str(record.get("note") or "")[:240],
+                    float(record.get("created_at") or now),
+                    float(record.get("updated_at") or now),
+                ),
+            ):
+                pass
+            await conn.commit()
+
+    async def list_comment_verifications(self, *, limit: int = 30) -> list[dict[str, Any]]:
+        """List recent Bilibili comment visibility verification records (newest first)."""
+        async with self._lock:
+            conn = self._require_conn()
+            async with conn.execute(
+                """
+                SELECT * FROM comment_verifications
+                ORDER BY updated_at DESC
+                LIMIT ?
+                """,
+                (max(1, int(limit)),),
+            ) as cur:
+                rows = await cur.fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            item = dict(r)
+            item["at_verified"] = bool(item.get("at_verified"))
+            item["anon_found"] = bool(item.get("anon_found"))
+            item["auth_found"] = bool(item.get("auth_found"))
+            out.append(item)
+        return out
+
+    async def count_comment_verifications_today(self) -> int:
+        """Count proactive comment @-mentions recorded in the last 24h (or current day)."""
+        day_start = self._clock() - 86_400.0
+        async with self._lock:
+            conn = self._require_conn()
+            async with conn.execute(
+                "SELECT COUNT(*) AS cnt FROM comment_verifications WHERE owner_mid != '' AND created_at >= ?",
+                (day_start,),
+            ) as cur:
+                row = await cur.fetchone()
+        return int(row["cnt"]) if row is not None else 0
+
+    async def reset_video_for_retry(self, media_key_or_id: str, *, platform: str | None = None) -> bool:
+        """Clear retry backoff on a failed video row so manual WebUI retry runs immediately."""
+        mkey, _plat, _mid = _split_media_key(media_key_or_id, platform)
+        now = self._clock()
+        async with self._lock:
+            conn = self._require_conn()
+            async with conn.execute(
+                """
+                UPDATE videos
+                SET next_retry_at = NULL,
+                    attempts = 0,
+                    updated_at = ?
+                WHERE media_key = ?
+                """,
+                (now, mkey),
+            ) as cur:
+                updated = int(cur.rowcount or 0) > 0
+            await conn.commit()
+        return updated

@@ -66,6 +66,30 @@ BILI_RANKING_V2_URL = "https://api.bilibili.com/x/web-interface/ranking/v2"
 BILI_REGION_DYNAMIC_URL = "https://api.bilibili.com/x/web-interface/dynamic/region"
 BILI_REGION_RANKING_URL = "https://api.bilibili.com/x/web-interface/ranking/region"
 BILI_HEARTBEAT_URL = "https://api.bilibili.com/x/click-interface/web/heartbeat"
+BILI_FAV_RESOURCE_LIST_URL = "https://api.bilibili.com/x/v3/fav/resource/list"
+
+_FAV_FID_URL_RE = re.compile(r"(?:[?&](?:fid|media_id)=|/medialist/detail/ml|/favlist\?[^#]*?fid=)(\d{4,20})", re.IGNORECASE)
+_FAV_ML_RE = re.compile(r"^(?:ml|fid|media_id)[:=]?\s*(\d{4,20})$", re.IGNORECASE)
+
+
+def parse_bili_fav_folder_id(raw: Any) -> str:
+    """Extract canonical numeric Bilibili favorites folder `media_id` from ID or URL."""
+    if raw is None or isinstance(raw, bool):
+        return ""
+    if isinstance(raw, int):
+        return str(raw) if raw > 0 and len(str(raw)) <= 20 else ""
+    text = str(raw).strip()
+    if not text:
+        return ""
+    if text.isdigit() and 4 <= len(text) <= 20:
+        return text
+    m = _FAV_ML_RE.fullmatch(text)
+    if m:
+        return m.group(1)
+    m = _FAV_FID_URL_RE.search(text)
+    if m:
+        return m.group(1)
+    return ""
 
 # Official Bilibili primary partition IDs keyed by canonical Chinese zone name.
 CHINESE_ZONE_MAP: dict[str, int] = {
@@ -268,6 +292,8 @@ def classify_endpoint_group(url: str) -> str:
         return "danmaku"
     if "/history/cursor" in low or "/heartbeat" in low:
         return "history"
+    if "/x/v3/fav/" in low:
+        return "fav"
     return "other"
 
 
@@ -287,7 +313,7 @@ class EndpointRiskGate:
 
     COOLDOWN_STEPS: tuple[float, ...] = (30.0, 60.0, 120.0, 300.0)
     KNOWN_GROUPS: frozenset[str] = frozenset(
-        ("rcmd", "search", "space", "popular", "view", "playurl", "subtitle", "danmaku", "history")
+        ("rcmd", "search", "space", "popular", "view", "playurl", "subtitle", "danmaku", "history", "fav")
     )
 
     def __init__(
@@ -526,9 +552,9 @@ def normalize_bili_url(url: str) -> str:
 
 
 def is_valid_ai_subtitle_url(sub_url: str, aid: int, cid: int) -> bool:
-    """Guard against Bilibili's 2026 stale/wrong-video AI subtitle bug.
+    """Guard against Bilibili's stale/wrong-video AI subtitle bug.
 
-    For `/ai_subtitle/` URLs whose filename stem exceeds 32 chars, the stem MUST
+    For `/ai_subtitle/` URLs whose filename stem is at least 20 chars, the stem MUST
     begin with `f"{aid}{cid}"`.
     """
     url = normalize_bili_url(sub_url)
@@ -538,7 +564,7 @@ def is_valid_ai_subtitle_url(sub_url: str, aid: int, cid: int) -> bool:
         return True
     parsed = urllib.parse.urlparse(url)
     stem = Path(parsed.path).stem
-    if len(stem) > 32 and aid > 0 and cid > 0:
+    if len(stem) >= 20 and aid > 0 and cid > 0:
         return stem.startswith(f"{aid}{cid}")
     return True
 
@@ -1514,6 +1540,25 @@ class BilibiliHttpClient:
             bvid, cid
         )
         return lowbr_urls, video_urls, dash_audio_urls
+
+    async def fetch_cover_url(self, bvid: str) -> str:
+        """Lightweight metadata lookup returning only the normalized HTTPS cover URL for a BV video."""
+        cleaned = str(bvid or "").strip()
+        if not is_valid_bvid(cleaned):
+            return ""
+        payload = await self._api_get(
+            BILI_VIEW_URL,
+            params={"bvid": cleaned},
+            signed=False,
+            include_auth=False,
+        )
+        code_raw = payload.get("code")
+        if code_raw is None or int(code_raw) != 0:
+            return ""
+        data = payload.get("data")
+        if not isinstance(data, Mapping):
+            return ""
+        return normalize_bili_url(str(data.get("pic") or ""))
 
     async def fetch_media(
         self,
@@ -2713,6 +2758,131 @@ class BilibiliHttpClient:
                     tags=tags[:8],
                     source_channel="search",
                     keyword=kw,
+                    media=media_stub,
+                    tname=tname,
+                    up_mid=up_mid,
+                )
+            )
+            if len(candidates) >= cap:
+                break
+        return candidates
+
+    async def fetch_fav_folder_videos(
+        self,
+        folder_id: str | int,
+        *,
+        page: int = 1,
+        page_size: int = 20,
+        limit: int = 15,
+    ) -> list[BrowseCandidate]:
+        """Fetch valid videos from a public/accessible Bilibili favorites folder feed pool.
+
+        Automatically skips invalidated/deleted entries (`attr == 9` or `已失效视频`) and
+        uses the isolated `fav` EndpointRiskGate bucket.
+        """
+        fid = parse_bili_fav_folder_id(folder_id)
+        if not fid:
+            return []
+        cap = max(1, min(40, int(limit)))
+        ps = max(1, min(20, int(page_size)))
+        pn = max(1, int(page))
+
+        payload = await self._api_get(
+            BILI_FAV_RESOURCE_LIST_URL,
+            params={
+                "media_id": fid,
+                "pn": str(pn),
+                "ps": str(ps),
+                "keyword": "",
+                "order": "mtime",
+                "type": "0",
+                "tid": "0",
+                "platform": "web",
+            },
+            signed=False,
+        )
+        data = payload.get("data")
+        if not isinstance(data, Mapping):
+            return []
+        medias = data.get("medias")
+        if not isinstance(medias, list):
+            return []
+
+        info = data.get("info") if isinstance(data.get("info"), Mapping) else {}
+        folder_title = str(info.get("title") or "").strip()[:60]
+        candidates: list[BrowseCandidate] = []
+        seen: set[str] = set()
+
+        for item in medias:
+            if not isinstance(item, Mapping):
+                continue
+            attr = _safe_int(item.get("attr"), 0)
+            title = str(item.get("title") or "").strip()
+            if attr == 9 or title == "已失效视频":
+                continue
+            # Type 2 = video archive in Bilibili fav resource list
+            item_type = _safe_int(item.get("type"), 2)
+            if item_type not in (0, 2):
+                continue
+            bvid = str(item.get("bvid") or item.get("bv_id") or "").strip()
+            if not is_valid_bvid(bvid) or bvid in seen:
+                continue
+            seen.add(bvid)
+
+            upper = item.get("upper") if isinstance(item.get("upper"), Mapping) else {}
+            cnt_info = item.get("cnt_info") if isinstance(item.get("cnt_info"), Mapping) else {}
+            author_name = str(upper.get("name") or "").strip()
+            up_mid = str(upper.get("mid") or "").strip()
+            desc = str(item.get("intro") or title).strip()
+            duration_s = float(_safe_int(item.get("duration"), 0))
+            cover_url = normalize_bili_url(str(item.get("cover") or ""))
+            share_url = f"https://www.bilibili.com/video/{bvid}"
+            tname = resolve_zone_name_from_tid(
+                item.get("tname"),
+                tid=item.get("tid"),
+            )
+            stats = VideoStats(
+                digg_count=_safe_int(cnt_info.get("thumb_up") or cnt_info.get("like")),
+                comment_count=_safe_int(cnt_info.get("reply")),
+                collect_count=_safe_int(cnt_info.get("collect")),
+                play_count=_safe_int(cnt_info.get("play")),
+                danmaku_count=_safe_int(cnt_info.get("danmaku")),
+            )
+            media_stub = VideoMedia(
+                platform="bilibili",
+                media_id=bvid,
+                bvid=bvid,
+                aid=_safe_int(item.get("id")),
+                title=title,
+                desc=desc,
+                share_url=share_url,
+                create_time=_safe_int(item.get("pubtime") or item.get("ctime")),
+                duration_ms=int(round(max(0.0, duration_s) * 1000)),
+                author=VideoAuthor(
+                    uid=up_mid,
+                    nickname=author_name,
+                    avatar_url=normalize_bili_url(str(upper.get("face") or "")),
+                ),
+                stats=stats,
+                cover_url=cover_url,
+                tname=tname,
+                transport_source="bili_http",
+            )
+            candidates.append(
+                BrowseCandidate(
+                    platform="bilibili",
+                    media_id=bvid,
+                    media_type="video",
+                    title=title,
+                    desc=desc,
+                    author_name=author_name,
+                    duration_s=duration_s,
+                    cover_url=cover_url,
+                    share_url=share_url,
+                    stats=stats,
+                    tags=[folder_title] if folder_title else [],
+                    source_channel="bili_fav",
+                    keyword=folder_title or f"fav:{fid}",
                     media=media_stub,
                     tname=tname,
                     up_mid=up_mid,

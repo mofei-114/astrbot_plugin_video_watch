@@ -32,6 +32,58 @@
     return "";
   }
 
+  const COVER_HTTPS_UPGRADE_SUFFIXES = [
+    "hdslb.com",
+    "bilibili.com",
+    "bilivideo.com",
+    "bilivideo.cn",
+    "biliimg.com",
+    "douyinpic.com",
+    "byteimg.com",
+    "bytedance.com",
+    "pstatp.com",
+    "snssdk.com",
+    "iesdouyin.com",
+    "amemv.com",
+    "ibytedtos.com",
+    "douyincdn.com",
+    "zjcdn.com",
+  ];
+
+  function normalizeCoverUrl(raw) {
+    if (typeof raw !== "string") return "";
+    let trimmed = raw.trim();
+    if (!trimmed) return "";
+    if (trimmed.startsWith("//")) {
+      trimmed = `https:${trimmed}`;
+    }
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+        return "";
+      }
+      const host = String(parsed.hostname || "").toLowerCase().replace(/\.$/, "");
+      if (
+        parsed.protocol === "http:"
+        && COVER_HTTPS_UPGRADE_SUFFIXES.some((sfx) => host === sfx || host.endsWith(`.${sfx}`))
+      ) {
+        parsed.protocol = "https:";
+      }
+      return parsed.href;
+    } catch (_err) {
+      return "";
+    }
+  }
+
+  function safeCoverDataUri(raw) {
+    if (typeof raw !== "string") return "";
+    const trimmed = raw.trim();
+    if (/^data:image\/(png|jpeg|jpg|webp|gif|avif);base64,[A-Za-z0-9+/=\s]+$/i.test(trimmed)) {
+      return trimmed;
+    }
+    return "";
+  }
+
   function safeQrDataUri(raw) {
     if (typeof raw !== "string") return "";
     const trimmed = raw.trim();
@@ -334,8 +386,33 @@
       return { text: "已看懂", cls: "pill-info" };
     }
     if (raw.includes("skip")) return { text: "已跳过", cls: "pill-neutral" };
-    if (raw.includes("fail") || raw.includes("err")) return { text: "解析受限", cls: "pill-warning" };
+    if (raw.includes("fail") || raw.includes("err")) return { text: "失败待重试", cls: "pill-warning" };
     return { text: "已记录", cls: "pill-neutral" };
+  }
+
+  function labelSourceChannel(source) {
+    const raw = String(source || "").trim().toLowerCase();
+    if (!raw) return "";
+    if (raw.includes("fav")) return "收藏夹投喂";
+    if (raw.includes("watchlist")) return "待看备忘录";
+    if (raw.includes("rcmd")) return "首页推荐";
+    if (raw.includes("popular")) return "热门榜";
+    if (raw.includes("zone")) return "中文分区";
+    if (raw.includes("frequent_up")) return "常看 UP";
+    if (raw.includes("search")) return "关键词探索";
+    if (raw.includes("reactive") || raw.includes("chat") || raw.includes("qq")) return "聊天发来";
+    if (raw.includes("retry")) return "面板重试";
+    return raw;
+  }
+
+  function labelVerifyStatus(status) {
+    const raw = String(status || "pending").trim().toLowerCase();
+    if (raw === "visible") return { text: "双视角可见", cls: "pill-success" };
+    if (raw === "folded") return { text: "已被折叠", cls: "pill-warning" };
+    if (raw === "shadow_hidden") return { text: "仅自己可见（疑似吞评）", cls: "pill-danger" };
+    if (raw === "deleted_or_filtered") return { text: "已删除或被拦截", cls: "pill-danger" };
+    if (raw === "inconclusive") return { text: "暂未定论", cls: "pill-neutral" };
+    return { text: "复核排队中", cls: "pill-info" };
   }
 
   function labelModality(mod) {
@@ -494,12 +571,19 @@
         browse_platforms: ["douyin", "bilibili"],
         browse_sources: ["hot_search", "feed", "popular"],
         bili_zone_names: ["生活", "动物圈", "美食"],
+        bili_fav_folder_ids: [],
         enable_bili_rcmd: true,
         enable_frequent_up_follow: true,
         explore_rate: 0.2,
         share_min_score: 7.0,
         max_bili_gets_per_run: 12,
         enable_watch_heartbeat: false,
+        enable_bili_comment_at_share: false,
+        bili_comment_at_owner_mid: "",
+        bili_comment_at_owner_name: "",
+        bili_comment_at_min_score: 8.5,
+        bili_comment_at_daily_limit: 2,
+        bili_comment_verify_enabled: true,
         interests: ["猫咪日常", "独立游戏"],
         max_candidates_per_run: 5,
         daily_share_limit: 5,
@@ -676,6 +760,38 @@
           { up_mid: "990011", up_name: "演示营销号A", count: 3, avg_score: 3.4, last_watched_at: Math.floor(Date.now() / 1000) - 432000, skip_until: Math.floor(Date.now() / 1000) + 2160000, remaining_days: 25.0 },
         ],
       },
+      interestProfile: {
+        interests: [
+          { topic: "治愈系猫咪日常", source: "manual", evidence: "闲暇最爱看软萌小动物" },
+          { topic: "独立游戏幕后", source: "persona_draft", evidence: "人设喜欢细品小众作品与创作过程" },
+        ],
+        dislikes: [
+          { topic: "硬广带货", source: "manual", evidence: "影响观看体验" },
+        ],
+        explore_seeds: [
+          { topic: "胶片摄影", source: "persona_draft", evidence: "偶尔想尝试缓慢安静的影像风格" },
+        ],
+        persona_name: "演示角色",
+        updated_at: Math.floor(Date.now() / 1000) - 3600,
+      },
+      commentVerifications: [
+        {
+          rpid: 200001,
+          oid: 10001,
+          reply_type: 1,
+          bvid: "BV1demo001",
+          owner_mid: "123456",
+          at_verified: true,
+          status: "visible",
+          checkpoint1_status: "visible",
+          checkpoint2_status: "",
+          anon_found: true,
+          auth_found: false,
+          note: "35s 游客视角已确认公开可见",
+          created_at: Math.floor(Date.now() / 1000) - 2400,
+          updated_at: Math.floor(Date.now() / 1000) - 2365,
+        },
+      ],
       commentInteractions: [
         {
           rpid: "200001",
@@ -1074,6 +1190,18 @@
         if (clean === "taste") {
           return deepClone(mockState.taste);
         }
+        if (clean === "taste/profile") {
+          const p = deepClone(mockState.interestProfile);
+          const summaryParts = [];
+          if (p.interests.length) summaryParts.push(`偏爱：${p.interests.map((x) => x.topic).join("、")}`);
+          if (p.dislikes.length) summaryParts.push(`少看：${p.dislikes.map((x) => x.topic).join("、")}`);
+          if (p.explore_seeds.length) summaryParts.push(`探索种子：${p.explore_seeds.map((x) => x.topic).join("、")}`);
+          return {
+            profile: p,
+            prompt_preview: summaryParts.join("；"),
+            active_persona_taste: deepClone(mockState.taste.active_persona_taste),
+          };
+        }
         if (clean === "comment-interact/status") {
           const repliedToday = mockState.commentInteractions.filter((x) => x.decision === "replied").length;
           const replySlot = String(mockConfig.comment_interact.reply_provider_id || "").trim();
@@ -1094,6 +1222,7 @@
               today_replies: repliedToday,
             },
             interactions: deepClone(mockState.commentInteractions),
+            recent_verifications: deepClone(mockState.commentVerifications),
             today_replies: repliedToday,
             daily_reply_limit: mockConfig.comment_interact.daily_reply_limit,
             bindings: buildMockEnrichedBindings(),
@@ -1120,7 +1249,17 @@
           const p = params?.platform || "all";
           const sort = params?.sort === "ranked" ? "ranked" : "recent";
           const lim = Math.max(1, Math.min(1000, Number(params?.limit || 30)));
+          const stF = String(params?.state || "all").toLowerCase();
+          const affF = String(params?.affinity || "all").toLowerCase();
+          const srcF = String(params?.source || "all").toLowerCase();
+          const minS = params?.min_score !== undefined && params?.min_score !== "" ? Number(params.min_score) : null;
+          const maxS = params?.max_score !== undefined && params?.max_score !== "" ? Number(params.max_score) : null;
           let items = deepClone(p === "all" ? mockState.history : mockState.history.filter((i) => i.platform === p));
+          if (stF && stF !== "all") items = items.filter((i) => String(i.state || "").toLowerCase().includes(stF));
+          if (affF && affF !== "all") items = items.filter((i) => String(i.persona_affinity || "").toLowerCase() === affF);
+          if (srcF && srcF !== "all") items = items.filter((i) => String(i.source_channel || "").toLowerCase().includes(srcF));
+          if (Number.isFinite(minS)) items = items.filter((i) => Number.isFinite(Number(i.self_score)) && Number(i.self_score) >= minS);
+          if (Number.isFinite(maxS)) items = items.filter((i) => Number.isFinite(Number(i.self_score)) && Number(i.self_score) <= maxS);
           if (sort === "ranked") {
             items.sort((a, b) => (Number(Boolean(b.pinned)) - Number(Boolean(a.pinned))) || ((b.importance || 0) - (a.importance || 0)) || ((b.updated_at || 0) - (a.updated_at || 0)));
           } else {
@@ -1136,6 +1275,9 @@
             limit: lim,
             has_more: total > sliced.length,
           };
+        }
+        if (clean === "history/cover-proxy") {
+          return { data_uri: "", content_type: "", bytes: 0, cached: false };
         }
         if (clean === "history/search") {
           const q = String(params?.q || "").trim().toLowerCase();
@@ -1470,6 +1612,64 @@
           mockState.refreshCandidates = mockState.refreshCandidates.filter((c) => c.media_key !== mk);
           return { ok: true, media_key: mk, digest_version: 2, skipped: false };
         }
+        if (clean === "history/retry") {
+          const mk = String(body.media_key || "");
+          const found = mockState.history.find((h) => h.media_key === mk);
+          if (!found) throw new Error("未找到对应的历史视频记录");
+          if (found.state === "failed") found.state = "watched";
+          found.digest_version = Number(found.digest_version || 1) + 1;
+          found.updated_at = Date.now();
+          return { media_key: mk, elapsed_s: 1.8, item: deepClone(found) };
+        }
+        if (clean === "taste/profile") {
+          const mode = String(body.mode || "replace").toLowerCase();
+          if (mode === "merge") {
+            for (const b of ["interests", "dislikes", "explore_seeds"]) {
+              const incoming = Array.isArray(body[b]) ? body[b] : [];
+              const existing = mockState.interestProfile[b] || [];
+              const seen = new Set(existing.map((e) => String(e.topic || "").toLowerCase()));
+              for (const entry of incoming) {
+                const topic = String(entry?.topic || "").trim();
+                if (topic && !seen.has(topic.toLowerCase())) {
+                  existing.push({ topic, source: entry?.source || "persona_draft", evidence: String(entry?.evidence || "") });
+                  seen.add(topic.toLowerCase());
+                }
+              }
+              mockState.interestProfile[b] = existing;
+            }
+          } else {
+            mockState.interestProfile = {
+              interests: Array.isArray(body.interests) ? deepClone(body.interests) : [],
+              dislikes: Array.isArray(body.dislikes) ? deepClone(body.dislikes) : [],
+              explore_seeds: Array.isArray(body.explore_seeds) ? deepClone(body.explore_seeds) : [],
+              persona_name: String(body.persona_name || mockState.interestProfile.persona_name || ""),
+              updated_at: Math.floor(Date.now() / 1000),
+            };
+          }
+          const p = mockState.interestProfile;
+          const summaryParts = [];
+          if (p.interests.length) summaryParts.push(`偏爱：${p.interests.map((x) => x.topic).join("、")}`);
+          if (p.dislikes.length) summaryParts.push(`少看：${p.dislikes.map((x) => x.topic).join("、")}`);
+          if (p.explore_seeds.length) summaryParts.push(`探索种子：${p.explore_seeds.map((x) => x.topic).join("、")}`);
+          return { profile: deepClone(p), prompt_preview: summaryParts.join("；"), mode };
+        }
+        if (clean === "taste/profile/draft") {
+          return {
+            draft: {
+              interests: [
+                { topic: "手作甜点教程", source: "persona_draft", evidence: "贴合人设中提到的手作料理喜好" },
+              ],
+              dislikes: [
+                { topic: "引战吐槽", source: "persona_draft", evidence: "人设对吵闹引战内容兴致偏低" },
+              ],
+              explore_seeds: [
+                { topic: "城市夜游 Vlog", source: "persona_draft", evidence: "与治愈慢节奏审美相近的新方向" },
+              ],
+            },
+            persona_name: "演示角色",
+            count: 3,
+          };
+        }
         if (clean === "history/restore") {
           const mk = String(body.media_key || "");
           mockState.rejectedVideos = mockState.rejectedVideos.filter((r) => r.media_key !== mk);
@@ -1527,8 +1727,13 @@
     friends: { douyin: [], bilibili: [], companion_targets: [] },
     friendsLoaded: false,
     history: [],
+    historyView: "wall",
     historyPlatform: "all",
     historySort: "recent",
+    historyState: "all",
+    historyAffinity: "all",
+    historySource: "all",
+    historyScoreBand: "all",
     historyLimit: 30,
     historyTotal: 0,
     historyAllTotal: 0,
@@ -1536,6 +1741,10 @@
     historyQuery: "",
     historySearchActive: false,
     historySearchMeta: null,
+    retryingKeys: new Set(),
+    coverProxyCache: new Map(),
+    coverBackfillTimer: null,
+    coverBackfillRetries: 0,
     activeMemTab: "topics",
     topics: [],
     refreshCandidates: [],
@@ -1554,9 +1763,13 @@
     watchlistFilter: "pending",
     watchlistPendingCount: 0,
     taste: null,
+    interestProfile: { interests: [], dislikes: [], explore_seeds: [], persona_name: "", updated_at: 0 },
+    interestPromptPreview: "",
+    interestDraft: null,
     commentInteract: {
       status: null,
       interactions: [],
+      recent_verifications: [],
       today_replies: 0,
       daily_reply_limit: 10,
       bindings: [],
@@ -2755,6 +2968,283 @@
         summaryBar.textContent = err.message || "暂时无法读取口味画像";
       }
     }
+    loadInterestProfile(silent).catch(() => {});
+  }
+
+  function normalizeInterestProfileShape(raw) {
+    const src = raw && typeof raw === "object" ? raw : {};
+    const normList = (arr) => (Array.isArray(arr) ? arr : [])
+      .map((item) => {
+        if (typeof item === "string") {
+          const topic = item.trim();
+          return topic ? { topic, source: "manual", evidence: "" } : null;
+        }
+        if (item && typeof item === "object") {
+          const topic = String(item.topic || "").trim();
+          if (!topic) return null;
+          return {
+            topic,
+            source: String(item.source || "manual").trim() || "manual",
+            evidence: String(item.evidence || "").trim(),
+          };
+        }
+        return null;
+      })
+      .filter(Boolean);
+    return {
+      interests: normList(src.interests),
+      dislikes: normList(src.dislikes),
+      explore_seeds: normList(src.explore_seeds),
+      persona_name: String(src.persona_name || "").trim(),
+      updated_at: Number(src.updated_at || 0),
+    };
+  }
+
+  async function loadInterestProfile(silent = false) {
+    try {
+      const data = await apiGet("taste/profile");
+      state.interestProfile = normalizeInterestProfileShape(data?.profile);
+      state.interestPromptPreview = String(data?.prompt_preview || "").trim();
+      renderInterestProfile();
+    } catch (err) {
+      if (!silent) {
+        showToast(err.message || "读取可编辑人设兴趣画像失败", "warning");
+      }
+    }
+  }
+
+  function renderInterestProfile() {
+    const prof = normalizeInterestProfileShape(state.interestProfile);
+    state.interestProfile = prof;
+    const total = prof.interests.length + prof.dislikes.length + prof.explore_seeds.length;
+    const badge = $("interest-profile-count");
+    if (badge) {
+      badge.textContent = `${total} 条规则`;
+      badge.className = total > 0 ? "mini-badge is-running" : "mini-badge";
+    }
+    const previewEl = $("interest-profile-preview");
+    if (previewEl) {
+      if (state.interestPromptPreview) {
+        previewEl.hidden = false;
+        previewEl.textContent = `当前注入挑片/打分提示词预览：${state.interestPromptPreview}`;
+      } else if (total > 0) {
+        const segs = [];
+        if (prof.interests.length) segs.push(`多留意：${prof.interests.map((x) => x.topic).join("、")}`);
+        if (prof.dislikes.length) segs.push(`少看：${prof.dislikes.map((x) => x.topic).join("、")}`);
+        if (prof.explore_seeds.length) segs.push(`探索种子：${prof.explore_seeds.map((x) => x.topic).join("、")}`);
+        previewEl.hidden = false;
+        previewEl.textContent = `当前注入挑片/打分提示词预览：${segs.join("；")}`;
+      } else {
+        previewEl.hidden = true;
+        previewEl.textContent = "";
+      }
+    }
+
+    const emptyCopy = {
+      interests: "还没有偏爱题材，可手动添加或点上方从人设生成草案",
+      dislikes: "还没有避雷题材（软降权，不会粗暴一刀切）",
+      explore_seeds: "还没有探索种子，可填几个想尝试的新方向",
+    };
+
+    ["interests", "dislikes", "explore_seeds"].forEach((bucket) => {
+      const listEl = $(`interest-list-${bucket}`);
+      if (!listEl) return;
+      const items = prof[bucket] || [];
+      if (items.length === 0) {
+        listEl.innerHTML = `<div class="muted-text text-xs">${escapeHtml(emptyCopy[bucket])}</div>`;
+        return;
+      }
+      listEl.innerHTML = items.map((entry, idx) => {
+        const srcLabel = entry.source === "persona_draft" ? "人设草案" : "手写";
+        return `
+          <div class="interest-entry-item">
+            <div class="interest-entry-copy">
+              <div class="interest-entry-topic">
+                <span>${escapeHtml(entry.topic)}</span>
+                <span class="interest-entry-source">${escapeHtml(srcLabel)}</span>
+              </div>
+              ${entry.evidence ? `<div class="interest-entry-evidence">${escapeHtml(entry.evidence)}</div>` : ""}
+            </div>
+            <button type="button" class="btn btn-ghost btn-xs" data-remove-interest-bucket="${escapeHtml(bucket)}" data-remove-interest-idx="${idx}" aria-label="移除条目">移除</button>
+          </div>
+        `;
+      }).join("");
+    });
+
+    renderInterestDraftPanel();
+  }
+
+  function renderInterestDraftPanel() {
+    const panel = $("interest-draft-panel");
+    const listEl = $("interest-draft-list");
+    if (!panel || !listEl) return;
+    const draft = state.interestDraft;
+    if (!draft) {
+      panel.hidden = true;
+      listEl.innerHTML = "";
+      return;
+    }
+    const bucketLabels = [
+      ["interests", "多留意（喜欢）", "pill-success"],
+      ["dislikes", "少看（避雷）", "pill-danger"],
+      ["explore_seeds", "探索种子", "pill-info"],
+    ];
+    const rows = [];
+    for (const [bucket, label, cls] of bucketLabels) {
+      const arr = Array.isArray(draft[bucket]) ? draft[bucket] : [];
+      arr.forEach((entry, idx) => {
+        const topic = String(entry?.topic || "").trim();
+        if (!topic) return;
+        const evidence = String(entry?.evidence || "").trim();
+        rows.push(`
+          <label class="interest-draft-item">
+            <input type="checkbox" checked data-draft-bucket="${escapeHtml(bucket)}" data-draft-idx="${idx}">
+            <div class="interest-entry-copy">
+              <div class="interest-entry-topic">
+                <span class="status-pill ${cls}">${escapeHtml(label)}</span>
+                <span>${escapeHtml(topic)}</span>
+              </div>
+              ${evidence ? `<div class="interest-entry-evidence">人设依据：${escapeHtml(evidence)}</div>` : ""}
+            </div>
+          </label>
+        `);
+      });
+    }
+    if (rows.length === 0) {
+      panel.hidden = true;
+      listEl.innerHTML = "";
+      return;
+    }
+    panel.hidden = false;
+    listEl.innerHTML = rows.join("");
+  }
+
+  function handleAddInterestEntry(bucket) {
+    if (!["interests", "dislikes", "explore_seeds"].includes(bucket)) return;
+    const topicInput = $(`interest-input-${bucket}`);
+    const evInput = $(`interest-evidence-${bucket}`);
+    const topic = String(topicInput?.value || "").trim();
+    const evidence = String(evInput?.value || "").trim();
+    if (!topic) {
+      showToast("请先输入想添加的题材或风格关键词", "warning");
+      return;
+    }
+    const arr = state.interestProfile[bucket] || (state.interestProfile[bucket] = []);
+    const exists = arr.some((e) => String(e.topic || "").trim().toLowerCase() === topic.toLowerCase());
+    if (exists) {
+      showToast(`「${topic}」已在列表中`, "info");
+      return;
+    }
+    arr.push({ topic, source: "manual", evidence });
+    if (topicInput) topicInput.value = "";
+    if (evInput) evInput.value = "";
+    state.interestPromptPreview = "";
+    renderInterestProfile();
+    showToast(`已添加「${topic}」，记得点击「保存兴趣画像」生效`, "info", 2200);
+  }
+
+  function handleRemoveInterestEntry(bucket, idx) {
+    const arr = state.interestProfile?.[bucket];
+    if (!Array.isArray(arr) || idx < 0 || idx >= arr.length) return;
+    const removed = arr.splice(idx, 1)[0];
+    state.interestPromptPreview = "";
+    renderInterestProfile();
+    if (removed?.topic) {
+      showToast(`已移除「${removed.topic}」（保存后生效）`, "info", 2000);
+    }
+  }
+
+  async function handleSaveInterestProfile() {
+    const btn = $("btn-save-interest-profile");
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "保存中…";
+    }
+    try {
+      const payload = {
+        mode: "replace",
+        interests: state.interestProfile.interests || [],
+        dislikes: state.interestProfile.dislikes || [],
+        explore_seeds: state.interestProfile.explore_seeds || [],
+        persona_name: state.interestProfile.persona_name || state.taste?.active_persona_taste?.persona_name || "",
+      };
+      const data = await apiPost("taste/profile", payload);
+      state.interestProfile = normalizeInterestProfileShape(data?.profile);
+      state.interestPromptPreview = String(data?.prompt_preview || "").trim();
+      renderInterestProfile();
+      showToast("可编辑人设兴趣画像已保存（软调序实时生效）", "success");
+    } catch (err) {
+      showToast(err.message || "保存人设兴趣画像失败", "error");
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = "保存兴趣画像";
+      }
+    }
+  }
+
+  async function handleDraftInterestProfile() {
+    const btn = $("btn-draft-interest-profile");
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "正在分析人设…";
+    }
+    try {
+      const data = await apiPost("taste/profile/draft", {}, 45000);
+      state.interestDraft = data?.draft || null;
+      if (data?.persona_name) {
+        state.interestProfile.persona_name = String(data.persona_name);
+      }
+      renderInterestDraftPanel();
+      showToast(`已生成 ${Number(data?.count || 0)} 条候选兴趣草案，请勾选后追加`, "success");
+    } catch (err) {
+      showToast(err.message || "从当前人设生成草案失败", "error");
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = "从当前人设生成草案";
+      }
+    }
+  }
+
+  async function handleApplyInterestDraft() {
+    const draft = state.interestDraft;
+    const listEl = $("interest-draft-list");
+    if (!draft || !listEl) return;
+    const selected = { interests: [], dislikes: [], explore_seeds: [] };
+    listEl.querySelectorAll('input[type="checkbox"]:checked').forEach((cb) => {
+      const bucket = cb.dataset.draftBucket || "";
+      const idx = parseInt(cb.dataset.draftIdx || "-1", 10);
+      const arr = Array.isArray(draft[bucket]) ? draft[bucket] : [];
+      if (selected[bucket] && idx >= 0 && idx < arr.length) {
+        selected[bucket].push(arr[idx]);
+      }
+    });
+    const pickedTotal = selected.interests.length + selected.dislikes.length + selected.explore_seeds.length;
+    if (pickedTotal === 0) {
+      showToast("请至少勾选一条候选草案", "warning");
+      return;
+    }
+    const btn = $("btn-apply-interest-draft");
+    if (btn) btn.disabled = true;
+    try {
+      const data = await apiPost("taste/profile", {
+        mode: "merge",
+        interests: selected.interests,
+        dislikes: selected.dislikes,
+        explore_seeds: selected.explore_seeds,
+        persona_name: state.interestProfile.persona_name || state.taste?.active_persona_taste?.persona_name || "",
+      });
+      state.interestProfile = normalizeInterestProfileShape(data?.profile);
+      state.interestPromptPreview = String(data?.prompt_preview || "").trim();
+      state.interestDraft = null;
+      renderInterestProfile();
+      showToast(`已追加 ${pickedTotal} 条草案到兴趣画像（原有手写项已完整保留）`, "success");
+    } catch (err) {
+      showToast(err.message || "追加兴趣草案失败", "error");
+    } finally {
+      if (btn) btn.disabled = false;
+    }
   }
 
   function renderTaste() {
@@ -3168,6 +3658,7 @@
       state.commentInteract = {
         status: data?.status || null,
         interactions: Array.isArray(data?.interactions) ? data.interactions : [],
+        recent_verifications: Array.isArray(data?.recent_verifications) ? data.recent_verifications : [],
         today_replies: Number(data?.today_replies ?? 0),
         daily_reply_limit: Number(data?.daily_reply_limit ?? 10),
         bindings: Array.isArray(data?.bindings) ? data.bindings : [],
@@ -3177,6 +3668,7 @@
       populateCommentInteractForm();
       renderCommentInteractBindings();
       renderCommentInteractHistory();
+      renderCommentVerifications();
       if (state.activeTab === "wizard") {
         syncWizardStep3FromConfig();
         renderWizardStep4();
@@ -3229,6 +3721,41 @@
           ${item.reply_text ? `<div class="ci-reply-box"><strong>她的回复：</strong>${escapeHtml(item.reply_text)}</div>` : ""}
           ${item.reason ? `<div class="muted-text text-xs">判断说明：${escapeHtml(item.reason)}</div>` : ""}
         </article>
+      `;
+    }).join("");
+  }
+
+  function renderCommentVerifications() {
+    const wrap = $("ci-verify-wrap");
+    const listEl = $("ci-verify-list");
+    if (!wrap || !listEl) return;
+    const rows = Array.isArray(state.commentInteract.recent_verifications)
+      ? state.commentInteract.recent_verifications
+      : [];
+    if (rows.length === 0) {
+      wrap.hidden = true;
+      listEl.innerHTML = "";
+      return;
+    }
+    wrap.hidden = false;
+    listEl.innerHTML = rows.slice(0, 12).map((row) => {
+      const badge = labelVerifyStatus(row.status);
+      const bvid = String(row.bvid || "").trim();
+      const rpid = String(row.rpid || "").trim();
+      const cp1 = String(row.checkpoint1_status || "").trim();
+      const cp2 = String(row.checkpoint2_status || "").trim();
+      const cpText = [cp1 ? `35s:${cp1}` : "", cp2 ? `10m:${cp2}` : ""].filter(Boolean).join(" → ");
+      return `
+        <div class="ci-verify-item">
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+            <span class="status-pill ${badge.cls}">${escapeHtml(badge.text)}</span>
+            ${row.at_verified ? `<span class="mini-badge is-running">真 @ 已确认</span>` : ""}
+            ${bvid ? `<span class="chip">${escapeHtml(bvid)}</span>` : ""}
+            ${rpid ? `<span class="muted-text text-xs tabular">#${escapeHtml(rpid)}</span>` : ""}
+            ${cpText ? `<span class="muted-text text-xs">${escapeHtml(cpText)}</span>` : ""}
+          </div>
+          <span class="muted-text text-xs">${escapeHtml(row.note || formatRelativeTime(row.updated_at || row.created_at))}</span>
+        </div>
       `;
     }).join("");
   }
@@ -3490,17 +4017,59 @@
     if (allBtn) allBtn.hidden = !state.historyHasMore;
   }
 
+  function buildHistoryScoreRange(band) {
+    if (band === "high") return { min_score: 8.0 };
+    if (band === "mid") return { min_score: 6.0, max_score: 7.99 };
+    if (band === "low") return { max_score: 5.99 };
+    return {};
+  }
+
+  function scheduleCoverBackfillRefresh(pendingCount, isSearch = false) {
+    if (state.coverBackfillTimer) {
+      window.clearTimeout(state.coverBackfillTimer);
+      state.coverBackfillTimer = null;
+    }
+    const pending = Number(pendingCount || 0);
+    if (pending <= 0 || state.coverBackfillRetries >= 2 || state.isStandalone) {
+      return;
+    }
+    state.coverBackfillRetries += 1;
+    state.coverBackfillTimer = window.setTimeout(() => {
+      state.coverBackfillTimer = null;
+      if (isSearch && state.historySearchActive && state.historyQuery.trim()) {
+        runHistorySearch(true);
+      } else if (!isSearch && !state.historySearchActive) {
+        loadHistory(true);
+      }
+    }, 2200);
+  }
+
   async function loadHistory(silent = false) {
     const container = $("history-list");
-    if (!silent && container) {
-      container.innerHTML = `<div class="empty-state">正在读取历史记录…</div>`;
+    if (!silent) {
+      state.coverBackfillRetries = 0;
+      if (state.coverBackfillTimer) {
+        window.clearTimeout(state.coverBackfillTimer);
+        state.coverBackfillTimer = null;
+      }
+      if (container) {
+        container.innerHTML = `<div class="empty-state">正在读取历史记录…</div>`;
+      }
     }
     try {
-      const data = await apiGet("history", {
+      const scoreRange = buildHistoryScoreRange(state.historyScoreBand);
+      const queryParams = {
         platform: state.historyPlatform,
         sort: state.historySort,
         limit: state.historyLimit,
-      });
+      };
+      if (state.historyState && state.historyState !== "all") queryParams.state = state.historyState;
+      if (state.historyAffinity && state.historyAffinity !== "all") queryParams.affinity = state.historyAffinity;
+      if (state.historySource && state.historySource !== "all") queryParams.source = state.historySource;
+      if (scoreRange.min_score !== undefined) queryParams.min_score = scoreRange.min_score;
+      if (scoreRange.max_score !== undefined) queryParams.max_score = scoreRange.max_score;
+
+      const data = await apiGet("history", queryParams);
       state.history = Array.isArray(data?.items) ? data.items : [];
       state.historyTotal = Number(data?.total ?? state.history.length);
       state.historyAllTotal = Number(data?.all_total ?? state.historyTotal);
@@ -3513,6 +4082,7 @@
       if (clearBtn) clearBtn.hidden = !state.historyQuery.trim();
       updateHistoryMetaUi();
       renderHistory();
+      scheduleCoverBackfillRefresh(data?.cover_backfill_pending, false);
     } catch (err) {
       if (container) {
         container.innerHTML = `<div class="empty-state">${escapeHtml(err.message || "暂时无法读取记录")}</div>`;
@@ -3532,8 +4102,15 @@
     const metaBar = $("history-search-meta");
     const clearBtn = $("btn-history-search-clear");
     if (clearBtn) clearBtn.hidden = false;
-    if (!silent && container) {
-      container.innerHTML = `<div class="empty-state">正在检索全库历史看片记忆…</div>`;
+    if (!silent) {
+      state.coverBackfillRetries = 0;
+      if (state.coverBackfillTimer) {
+        window.clearTimeout(state.coverBackfillTimer);
+        state.coverBackfillTimer = null;
+      }
+      if (container) {
+        container.innerHTML = `<div class="empty-state">正在检索全库历史看片记忆…</div>`;
+      }
     }
     try {
       const data = await apiGet("history/search", {
@@ -3569,6 +4146,7 @@
       }
       updateHistoryMetaUi();
       renderHistory();
+      scheduleCoverBackfillRefresh(data?.cover_backfill_pending, true);
     } catch (err) {
       showToast(err.message || "检索观看记忆失败", "error");
       if (container) {
@@ -5452,9 +6030,232 @@
     `;
   }
 
+  async function fetchProxiedCoverDataUri(rawUrl) {
+    const key = String(rawUrl || "").trim();
+    if (!key || state.isStandalone) return "";
+    if (state.coverProxyCache.has(key)) {
+      return state.coverProxyCache.get(key) || "";
+    }
+    try {
+      const data = await apiGet("history/cover-proxy", { url: key }, 12000);
+      const safeUri = safeCoverDataUri(data?.data_uri);
+      if (state.coverProxyCache.size >= 128) {
+        const firstKey = state.coverProxyCache.keys().next().value;
+        if (firstKey !== undefined) state.coverProxyCache.delete(firstKey);
+      }
+      state.coverProxyCache.set(key, safeUri);
+      return safeUri;
+    } catch (_err) {
+      if (state.coverProxyCache.size >= 128) {
+        const firstKey = state.coverProxyCache.keys().next().value;
+        if (firstKey !== undefined) state.coverProxyCache.delete(firstKey);
+      }
+      state.coverProxyCache.set(key, "");
+      return "";
+    }
+  }
+
+  function attachCoverImageFallbacks(container) {
+    if (!container) return;
+    container.querySelectorAll("img.cover-card-img, img.detail-cover-img").forEach((img) => {
+      const mediaWrap = img.closest(".cover-card-media, .detail-cover-wrap");
+      const isDetail = img.classList.contains("detail-cover-img");
+
+      const finishLoaded = () => {
+        img.classList.add("is-loaded");
+        if (mediaWrap) {
+          mediaWrap.classList.remove("is-loading");
+          const skel = mediaWrap.querySelector(".cover-card-skeleton");
+          if (skel) skel.remove();
+        }
+      };
+
+      const renderPlaceholder = () => {
+        if (mediaWrap) {
+          mediaWrap.classList.remove("is-loading");
+          const skel = mediaWrap.querySelector(".cover-card-skeleton");
+          if (skel) skel.remove();
+          mediaWrap.dataset.coverFallback = "1";
+        }
+        if (isDetail && mediaWrap) {
+          mediaWrap.hidden = true;
+          return;
+        }
+        const plat = img.dataset.platform === "douyin" ? "douyin" : "bilibili";
+        const placeholder = document.createElement("div");
+        placeholder.className = `cover-card-placeholder ${plat === "douyin" ? "is-douyin" : "is-bilibili"}`;
+        placeholder.textContent = labelPlatform(plat);
+        img.replaceWith(placeholder);
+      };
+
+      const handleFailure = async () => {
+        const origUrl = String(img.dataset.coverSrc || "").trim();
+        if (!origUrl || img.dataset.proxyTried === "1" || state.isStandalone) {
+          renderPlaceholder();
+          return;
+        }
+        img.dataset.proxyTried = "1";
+        const dataUri = await fetchProxiedCoverDataUri(origUrl);
+        if (!img.isConnected) return;
+        if (!dataUri) {
+          renderPlaceholder();
+          return;
+        }
+        img.addEventListener("load", () => {
+          if (img.naturalWidth > 0) finishLoaded();
+          else renderPlaceholder();
+        }, { once: true });
+        img.addEventListener("error", renderPlaceholder, { once: true });
+        img.src = dataUri;
+      };
+
+      if (img.complete) {
+        if (img.naturalWidth > 0) {
+          finishLoaded();
+          return;
+        }
+        handleFailure();
+        return;
+      }
+
+      img.addEventListener("load", () => {
+        if (img.naturalWidth > 0) finishLoaded();
+        else handleFailure();
+      }, { once: true });
+      img.addEventListener("error", () => {
+        handleFailure();
+      }, { once: true });
+    });
+  }
+
+  async function handleRetryHistory(mediaKey, triggerBtn) {
+    const mk = String(mediaKey || "").trim();
+    if (!mk || state.retryingKeys.has(mk)) return;
+    state.retryingKeys.add(mk);
+    const origText = triggerBtn ? triggerBtn.textContent : "重试";
+    const startedAt = Date.now();
+    let tickTimer = null;
+    if (triggerBtn) {
+      triggerBtn.disabled = true;
+      triggerBtn.textContent = "重试中 0.0s";
+      tickTimer = window.setInterval(() => {
+        const sec = ((Date.now() - startedAt) / 1000).toFixed(1);
+        triggerBtn.textContent = `重试中 ${sec}s`;
+      }, 200);
+    }
+    try {
+      const res = await apiPost("history/retry", { media_key: mk }, 90000);
+      const elapsed = Number(res?.elapsed_s || ((Date.now() - startedAt) / 1000)).toFixed(1);
+      if (res?.item && typeof res.item === "object") {
+        const idx = state.history.findIndex((h) => h.media_key === mk);
+        if (idx >= 0) state.history[idx] = res.item;
+        renderHistory();
+      } else {
+        await loadHistory(true);
+      }
+      showToast(`重试成功（用时 ${elapsed}s）`, "success");
+      const detailModal = $("history-detail-modal");
+      if (detailModal && !detailModal.hidden && detailModal.dataset.mediaKey === mk) {
+        openHistoryDetailModal(mk);
+      }
+    } catch (err) {
+      showToast(err.message || "重试观看失败", "error");
+    } finally {
+      if (tickTimer) window.clearInterval(tickTimer);
+      state.retryingKeys.delete(mk);
+      if (triggerBtn && triggerBtn.isConnected) {
+        triggerBtn.disabled = false;
+        triggerBtn.textContent = origText;
+      }
+    }
+  }
+
+  function openHistoryDetailModal(mediaKey) {
+    const mk = String(mediaKey || "").trim();
+    const modal = $("history-detail-modal");
+    const titleEl = $("history-detail-title");
+    const bodyEl = $("history-detail-body");
+    const footerEl = $("history-detail-footer");
+    if (!modal || !bodyEl || !footerEl) return;
+
+    const item = state.history.find((h) => String(h.media_key || "") === mk);
+    if (!item) {
+      showToast("未找到该条视频详情", "warning");
+      return;
+    }
+
+    const plat = item.platform === "douyin" ? "douyin" : "bilibili";
+    const tagCls = plat === "douyin" ? "tag-douyin" : "tag-bilibili";
+    const stBadge = labelHistoryState(item.state);
+    const affBadge = renderPersonaAffinityBadge(item.persona_affinity);
+    const hasScore = item.self_score !== null && item.self_score !== undefined && Number.isFinite(Number(item.self_score));
+    const scoreNum = hasScore ? Number(item.self_score) : 0;
+    const coverUrl = normalizeCoverUrl(item.cover_url);
+    const href = safeHttpUrl(item.share_url);
+    const durText = formatDuration(item.duration_s);
+    const sourceLabel = labelSourceChannel(item.source_channel);
+    const authorName = item.author || item.author_name || "";
+    const highlights = Array.isArray(item.visual_highlights) ? item.visual_highlights.filter(Boolean) : [];
+    const spoken = Array.isArray(item.spoken_points) ? item.spoken_points.filter(Boolean) : [];
+    const timeline = Array.isArray(item.timeline) ? item.timeline.filter(Boolean) : [];
+    const lastErr = String(item.last_error || "").trim();
+
+    if (titleEl) titleEl.textContent = item.title || "视频观看详情";
+    modal.dataset.mediaKey = mk;
+
+    bodyEl.innerHTML = `
+      ${coverUrl ? `<div class="detail-cover-wrap is-loading"><div class="cover-card-skeleton" aria-hidden="true"></div><img class="detail-cover-img" src="${escapeHtml(coverUrl)}" data-cover-src="${escapeHtml(coverUrl)}" data-platform="${plat}" alt="${escapeHtml(item.title || "视频封面")}" referrerpolicy="no-referrer" loading="lazy"></div>` : ""}
+      <div class="detail-meta-strip">
+        <span class="platform-tag ${tagCls}">${escapeHtml(labelPlatform(plat))}</span>
+        <span class="status-pill ${stBadge.cls}">${escapeHtml(stBadge.text)}</span>
+        ${affBadge}
+        ${hasScore ? `<span class="score-pill ${scoreClass(scoreNum)}">${scoreNum.toFixed(1)} 分</span>` : ""}
+        ${item.tname ? `<span class="chip">${escapeHtml(item.tname)}</span>` : ""}
+        ${sourceLabel ? `<span class="chip">${escapeHtml(sourceLabel)}</span>` : ""}
+        ${durText ? `<span class="chip tabular">${escapeHtml(durText)}</span>` : ""}
+        ${authorName ? `<span class="muted-text text-xs">UP：${escapeHtml(authorName)}</span>` : ""}
+      </div>
+      ${lastErr ? `<div class="cover-card-error">最近失败原因：${escapeHtml(lastErr)}</div>` : ""}
+      <div class="detail-section">
+        <h4>视频摘要</h4>
+        <p class="text-sm">${escapeHtml(item.summary || "暂无摘要（可点击下方「一键重试」重新理解）")}</p>
+      </div>
+      ${item.impression ? `<div class="detail-section"><h4>观看观感</h4><p class="text-sm">${escapeHtml(item.impression)}</p></div>` : ""}
+      ${item.taste_reason ? `<div class="detail-section"><h4>人格偏好理由</h4><p class="text-sm">${escapeHtml(item.taste_reason)}</p></div>` : ""}
+      ${highlights.length > 0 ? `<div class="detail-section"><h4>画面亮点</h4><ul class="detail-list">${highlights.map((x) => `<li>${escapeHtml(x)}</li>`).join("")}</ul></div>` : ""}
+      ${spoken.length > 0 ? `<div class="detail-section"><h4>口播与字幕要点</h4><ul class="detail-list">${spoken.map((x) => `<li>${escapeHtml(x)}</li>`).join("")}</ul></div>` : ""}
+      ${timeline.length > 0 ? `<div class="detail-section"><h4>关键时间轴</h4><ul class="detail-list">${timeline.map((t) => {
+        const at = t && typeof t === "object" ? formatTimestampMmSs(t.at) : "";
+        const txt = t && typeof t === "object" ? String(t.text || "") : String(t || "");
+        return `<li>${at ? `<strong class="tabular">${escapeHtml(at)}</strong> ` : ""}${escapeHtml(txt)}</li>`;
+      }).join("")}</ul></div>` : ""}
+    `;
+
+    footerEl.innerHTML = `
+      <button type="button" class="btn btn-secondary btn-sm" data-modal-retry-key="${escapeHtml(mk)}">${item.state === "failed" ? "一键重试" : "重新理解"}</button>
+      ${href ? `<button type="button" class="btn btn-ghost btn-sm btn-copy-url" data-copy-url="${escapeHtml(href)}">复制原链接</button>` : ""}
+      <button type="button" class="btn btn-primary btn-sm" data-modal-close-detail="1">关闭</button>
+    `;
+
+    modal.hidden = false;
+    attachCoverImageFallbacks(bodyEl);
+  }
+
+  function closeHistoryDetailModal() {
+    const modal = $("history-detail-modal");
+    if (modal) {
+      modal.hidden = true;
+      delete modal.dataset.mediaKey;
+    }
+  }
+
   function renderHistory() {
     const container = $("history-list");
     if (!container) return;
+
+    const isWall = state.historyView !== "list";
+    container.classList.toggle("history-wall-grid", isWall);
+    container.classList.toggle("history-grid", !isWall);
 
     const q = state.historyQuery.trim().toLowerCase();
     const filtered = state.historySearchActive
@@ -5466,7 +6267,77 @@
       });
 
     if (filtered.length === 0) {
-      container.innerHTML = `<div class="empty-state">${q ? "没有找到匹配的视频记录，换个关键词或点「检索记忆」试试吧" : "暂时还没有观看记录，在上方粘贴一条抖音或 B 站链接试试看吧"}</div>`;
+      container.innerHTML = `<div class="empty-state">${q ? "没有找到匹配的视频记录，换个关键词或点「检索记忆」试试吧" : "当前筛选条件下暂无观看记录"}</div>`;
+      return;
+    }
+
+    if (isWall) {
+      container.innerHTML = filtered.map((item) => {
+        const plat = item.platform === "douyin" ? "douyin" : "bilibili";
+        const tagCls = plat === "douyin" ? "tag-douyin" : "tag-bilibili";
+        const stBadge = labelHistoryState(item.state);
+        const isFailed = String(item.state || "").toLowerCase() === "failed";
+        const href = safeHttpUrl(item.share_url);
+        const coverUrl = normalizeCoverUrl(item.cover_url);
+        const timeText = formatRelativeTime(item.updated_at);
+        const durText = formatDuration(item.duration_s);
+        const isPinned = Boolean(item.pinned);
+        const hasScore = item.self_score !== null && item.self_score !== undefined && Number.isFinite(Number(item.self_score));
+        const scoreNum = hasScore ? Number(item.self_score) : 0;
+        const affBadge = renderPersonaAffinityBadge(item.persona_affinity);
+        const sourceLabel = labelSourceChannel(item.source_channel);
+        const authorName = item.author || item.author_name || "";
+        const mediaKey = String(item.media_key || "").trim();
+        const lastErr = String(item.last_error || "").trim();
+        const isRetrying = state.retryingKeys.has(mediaKey);
+
+        const mediaHtml = coverUrl
+          ? `<div class="cover-card-skeleton" aria-hidden="true"></div><img class="cover-card-img" src="${escapeHtml(coverUrl)}" data-cover-src="${escapeHtml(coverUrl)}" alt="${escapeHtml(item.title || "视频封面")}" data-platform="${plat}" referrerpolicy="no-referrer" loading="lazy">`
+          : `<div class="cover-card-placeholder ${plat === "douyin" ? "is-douyin" : "is-bilibili"}">${escapeHtml(labelPlatform(plat))}</div>`;
+
+        return `
+          <article class="cover-card ${isPinned ? "is-pinned" : ""} ${isFailed ? "is-failed" : ""}">
+            <div class="cover-card-media ${coverUrl ? "is-loading" : ""}" data-detail-key="${escapeHtml(mediaKey)}" role="button" tabindex="0" aria-label="查看详情">
+              ${mediaHtml}
+              <div class="cover-card-overlay-top">
+                <div class="cover-card-overlay-top-left">
+                  <span class="platform-tag ${tagCls}">${escapeHtml(labelPlatform(plat))}</span>
+                  ${isPinned ? `<span class="pin-badge">置顶</span>` : ""}
+                  ${sourceLabel ? `<span class="chip">${escapeHtml(sourceLabel)}</span>` : ""}
+                </div>
+                <span class="status-pill ${stBadge.cls}">${escapeHtml(stBadge.text)}</span>
+              </div>
+              <div class="cover-card-overlay-bottom">
+                <div style="display:flex;align-items:center;gap:4px;flex-wrap:wrap">
+                  ${affBadge}
+                  ${hasScore ? `<span class="score-pill ${scoreClass(scoreNum)}">${scoreNum.toFixed(1)}</span>` : ""}
+                </div>
+                ${durText ? `<span class="cover-card-duration tabular">${escapeHtml(durText)}</span>` : ""}
+              </div>
+            </div>
+            <div class="cover-card-body">
+              <div class="cover-card-title">${escapeHtml(item.title || "未命名作品")}</div>
+              <div class="cover-card-meta">
+                <span>${authorName ? escapeHtml(authorName) : escapeHtml(labelWatchMode(item.mode_used))}</span>
+                ${item.tname ? `<span>· ${escapeHtml(item.tname)}</span>` : ""}
+                <span>· ${escapeHtml(timeText)}</span>
+              </div>
+              ${isFailed && lastErr
+                ? `<div class="cover-card-error">${escapeHtml(lastErr)}</div>`
+                : `<p class="cover-card-summary">${escapeHtml(item.summary || item.taste_reason || "暂无摘要")}</p>`}
+              <div class="cover-card-foot">
+                <span class="history-item-actions">
+                  ${mediaKey ? `<button type="button" class="btn btn-ghost btn-xs" data-detail-key="${escapeHtml(mediaKey)}">详情</button>` : ""}
+                  ${mediaKey ? `<button type="button" class="btn ${isFailed ? "btn-primary" : "btn-ghost"} btn-xs" data-retry-key="${escapeHtml(mediaKey)}" ${isRetrying ? "disabled" : ""}>${isFailed ? "一键重试" : "重刷"}</button>` : ""}
+                  ${mediaKey ? `<button type="button" class="btn btn-ghost btn-xs btn-pin ${isPinned ? "is-pinned" : ""}" data-pin-key="${escapeHtml(mediaKey)}" data-pin-next="${isPinned ? "false" : "true"}">${isPinned ? "取消置顶" : "置顶"}</button>` : ""}
+                </span>
+                ${href ? `<button type="button" class="btn btn-ghost btn-xs btn-copy-url" data-copy-url="${escapeHtml(href)}">复制原链接</button>` : ""}
+              </div>
+            </div>
+          </article>
+        `;
+      }).join("");
+      attachCoverImageFallbacks(container);
       return;
     }
 
@@ -5474,6 +6345,7 @@
       const plat = item.platform === "douyin" ? "douyin" : "bilibili";
       const tagCls = plat === "douyin" ? "tag-douyin" : "tag-bilibili";
       const stBadge = labelHistoryState(item.state);
+      const isFailed = String(item.state || "").toLowerCase() === "failed";
       const href = safeHttpUrl(item.share_url);
       const dur = formatDuration(item.duration_s);
       const timeText = formatRelativeTime(item.updated_at);
@@ -5481,9 +6353,12 @@
       const digestVer = Number(item.digest_version || 1);
       const hasScore = item.self_score !== null && item.self_score !== undefined && Number.isFinite(Number(item.self_score));
       const scoreNum = hasScore ? Number(item.self_score) : 0;
+      const affBadge = renderPersonaAffinityBadge(item.persona_affinity);
+      const sourceLabel = labelSourceChannel(item.source_channel);
       const authorName = item.author || item.author_name || "";
       const tasteReason = String(item.taste_reason || "").trim();
       const mediaKey = String(item.media_key || "").trim();
+      const isRetrying = state.retryingKeys.has(mediaKey);
 
       return `
         <article class="history-item ${isPinned ? "is-pinned" : ""}">
@@ -5492,6 +6367,8 @@
               <span class="platform-tag ${tagCls}">${escapeHtml(labelPlatform(plat))}</span>
               ${dur ? `<span class="chip tabular duration-badge">时长 ${escapeHtml(dur)}</span>` : ""}
               ${isPinned ? `<span class="pin-badge">置顶</span>` : ""}
+              ${affBadge}
+              ${sourceLabel ? `<span class="chip">${escapeHtml(sourceLabel)}</span>` : ""}
               ${hasScore ? `<span class="score-pill ${scoreClass(scoreNum)}">${scoreNum.toFixed(1)} 分</span>` : ""}
               ${digestVer > 1 ? `<span class="version-badge">v${digestVer}</span>` : ""}
             </div>
@@ -5506,6 +6383,8 @@
           <div class="history-item-foot">
             <span>${escapeHtml(timeText)}</span>
             <span class="history-item-actions">
+              ${mediaKey ? `<button type="button" class="btn btn-ghost btn-xs" data-detail-key="${escapeHtml(mediaKey)}">详情</button>` : ""}
+              ${mediaKey ? `<button type="button" class="btn ${isFailed ? "btn-primary" : "btn-ghost"} btn-xs" data-retry-key="${escapeHtml(mediaKey)}" ${isRetrying ? "disabled" : ""}>${isFailed ? "一键重试" : "重刷"}</button>` : ""}
               ${mediaKey ? `<button type="button" class="btn btn-ghost btn-xs btn-pin ${isPinned ? "is-pinned" : ""}" data-pin-key="${escapeHtml(mediaKey)}" data-pin-next="${isPinned ? "false" : "true"}">${isPinned ? "取消置顶" : "置顶"}</button>` : ""}
               ${href ? `<button type="button" class="btn btn-ghost btn-xs" data-rewatch-url="${escapeHtml(href)}">再次试看</button>` : ""}
               ${href ? `<button type="button" class="btn btn-ghost btn-xs btn-copy-url" data-copy-url="${escapeHtml(href)}">复制原链接</button>` : ""}
@@ -7389,6 +8268,49 @@
     });
     $("btn-refresh-taste").addEventListener("click", () => loadTaste());
 
+    // Tab 03 Card 02b: Editable Persona-Driven Interest Profile
+    const btnDraftInterest = $("btn-draft-interest-profile");
+    if (btnDraftInterest) btnDraftInterest.addEventListener("click", handleDraftInterestProfile);
+    const btnSaveInterest = $("btn-save-interest-profile");
+    if (btnSaveInterest) btnSaveInterest.addEventListener("click", handleSaveInterestProfile);
+    const btnApplyDraft = $("btn-apply-interest-draft");
+    if (btnApplyDraft) btnApplyDraft.addEventListener("click", handleApplyInterestDraft);
+    const btnCancelDraft = $("btn-cancel-interest-draft");
+    if (btnCancelDraft) {
+      btnCancelDraft.addEventListener("click", () => {
+        state.interestDraft = null;
+        renderInterestDraftPanel();
+      });
+    }
+    const cardInterestProfile = $("card-interest-profile");
+    if (cardInterestProfile) {
+      cardInterestProfile.addEventListener("click", (ev) => {
+        const addBtn = ev.target.closest("[data-add-bucket]");
+        if (addBtn) {
+          handleAddInterestEntry(addBtn.dataset.addBucket || "");
+          return;
+        }
+        const rmBtn = ev.target.closest("[data-remove-interest-bucket]");
+        if (rmBtn) {
+          handleRemoveInterestEntry(
+            rmBtn.dataset.removeInterestBucket || "",
+            parseInt(rmBtn.dataset.removeInterestIdx || "-1", 10)
+          );
+        }
+      });
+      ["interests", "dislikes", "explore_seeds"].forEach((bucket) => {
+        const inp = $(`interest-input-${bucket}`);
+        if (inp) {
+          inp.addEventListener("keydown", (ev) => {
+            if (ev.key === "Enter") {
+              ev.preventDefault();
+              handleAddInterestEntry(bucket);
+            }
+          });
+        }
+      });
+    }
+
     // Tab 03 Card 04: Bilibili Comment @-Interact controls
     $("toggle-ci-enabled").addEventListener("change", (ev) => {
       handleToggleCommentInteract(ev.target.checked, ev.target);
@@ -7474,7 +8396,44 @@
       });
     });
 
-    // History filters, sort, semantic search & pin toggle
+    // History view mode, filters, sort, semantic search, retry, detail modal & pin toggle
+    document.querySelectorAll("[data-history-view]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.historyView = btn.dataset.historyView === "list" ? "list" : "wall";
+        document.querySelectorAll("[data-history-view]").forEach((b) => {
+          b.classList.toggle("is-active", b === btn);
+        });
+        renderHistory();
+      });
+    });
+    const histFilterState = $("history-filter-state");
+    if (histFilterState) {
+      histFilterState.addEventListener("change", (ev) => {
+        state.historyState = ev.target.value || "all";
+        loadHistory();
+      });
+    }
+    const histFilterAffinity = $("history-filter-affinity");
+    if (histFilterAffinity) {
+      histFilterAffinity.addEventListener("change", (ev) => {
+        state.historyAffinity = ev.target.value || "all";
+        loadHistory();
+      });
+    }
+    const histFilterSource = $("history-filter-source");
+    if (histFilterSource) {
+      histFilterSource.addEventListener("change", (ev) => {
+        state.historySource = ev.target.value || "all";
+        loadHistory();
+      });
+    }
+    const histFilterScore = $("history-filter-score");
+    if (histFilterScore) {
+      histFilterScore.addEventListener("change", (ev) => {
+        state.historyScoreBand = ev.target.value || "all";
+        loadHistory();
+      });
+    }
     document.querySelectorAll("[data-history-platform]").forEach((btn) => {
       btn.addEventListener("click", () => {
         state.historyPlatform = btn.dataset.historyPlatform || "all";
@@ -7549,6 +8508,11 @@
       else loadHistory();
     });
     $("history-list").addEventListener("click", (ev) => {
+      const retryBtn = ev.target.closest("[data-retry-key]");
+      if (retryBtn) {
+        handleRetryHistory(retryBtn.dataset.retryKey, retryBtn);
+        return;
+      }
       const pinBtn = ev.target.closest("[data-pin-key]");
       if (pinBtn) {
         handleTogglePin(pinBtn.dataset.pinKey, pinBtn.dataset.pinNext === "true", pinBtn);
@@ -7557,6 +8521,11 @@
       const copyBtn = ev.target.closest("[data-copy-url]");
       if (copyBtn) {
         handleCopyShareUrl(copyBtn.dataset.copyUrl, copyBtn);
+        return;
+      }
+      const detailTrigger = ev.target.closest("[data-detail-key]");
+      if (detailTrigger) {
+        openHistoryDetailModal(detailTrigger.dataset.detailKey);
         return;
       }
       const btn = ev.target.closest("[data-rewatch-url]");
@@ -7573,6 +8542,33 @@
         triggerBtn: $("btn-sandbox-watch"),
       });
     });
+
+    // History Detail Modal controls
+    const closeDetailBtn = $("btn-close-detail-modal");
+    if (closeDetailBtn) closeDetailBtn.addEventListener("click", closeHistoryDetailModal);
+    const detailModalEl = $("history-detail-modal");
+    if (detailModalEl) {
+      detailModalEl.addEventListener("click", (ev) => {
+        if (ev.target === detailModalEl) {
+          closeHistoryDetailModal();
+          return;
+        }
+        const closeBtn = ev.target.closest("[data-modal-close-detail]");
+        if (closeBtn) {
+          closeHistoryDetailModal();
+          return;
+        }
+        const retryBtn = ev.target.closest("[data-modal-retry-key]");
+        if (retryBtn) {
+          handleRetryHistory(retryBtn.dataset.modalRetryKey, retryBtn);
+          return;
+        }
+        const copyBtn = ev.target.closest("[data-copy-url]");
+        if (copyBtn) {
+          handleCopyShareUrl(copyBtn.dataset.copyUrl, copyBtn);
+        }
+      });
+    }
 
     // Memory Governance sub-tabs & actions (Tab 04 Card 03)
     document.querySelectorAll("[data-mem-tab]").forEach((btn) => {
@@ -7855,6 +8851,7 @@
       }
       if (ev.key === "Escape") {
         if (state.themeMenuOpen) setThemePopoverOpen(false);
+        else if ($("history-detail-modal") && !$("history-detail-modal").hidden) closeHistoryDetailModal();
         else if (!$("confirm-modal").hidden) closeConfirm(false);
         else if (state.qr.open) closeQrModal();
         else if (state.activeTab === "settings" && $("settings-search")?.value) {

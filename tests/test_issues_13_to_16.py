@@ -465,7 +465,7 @@ async def test_web_api_issues_13_and_15_config_validation_and_comment_status(
     api = VideoWatchWebAPI(plugin, request_getter=lambda: req_holder["req"])
 
     try:
-        assert len(api.route_specs()) == 37
+        assert len(api.route_specs()) == 42
 
         # 1. Valid save for Issue #13 + Issue #15 settings (including -1 unlimited daily limit)
         req_holder["req"] = _FakeReq(

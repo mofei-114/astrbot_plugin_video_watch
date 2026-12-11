@@ -167,7 +167,7 @@ async def test_v1_2_0_watchlist_taste_stt_and_watch_digest(tmp_path: Path) -> No
     api = VideoWatchWebAPI(plugin, request_getter=lambda: req_holder["req"])
 
     try:
-        assert api.register() == 37
+        assert api.register() == 42
 
         # 1. Auth guard blocks unauthenticated operator on all 6 new v1.2.0 routes
         new_routes = (
@@ -349,7 +349,7 @@ async def test_v1_2_0_watchlist_taste_stt_and_watch_digest(tmp_path: Path) -> No
         assert cfg["proactive"]["enable_watch_heartbeat"] is True
         assert cfg["role_gate"]["min_promote_score"] == 7.0
 
-        assert api.unregister() == 37
+        assert api.unregister() == 42
     finally:
         await store.close()
 

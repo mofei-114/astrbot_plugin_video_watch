@@ -81,6 +81,7 @@ if __package__:
         BilibiliHttpClient,
     )
     from .video_watch.providers.bilibili.comment_client import BilibiliCommentClient
+    from .video_watch.providers.bilibili.comment_verify import CommentVisibilityVerifier
     from .video_watch.providers.douyin import (
         BrowserXhrTransport,
         DouyinDmClient,
@@ -165,6 +166,7 @@ else:
         BilibiliHttpClient,
     )
     from video_watch.providers.bilibili.comment_client import BilibiliCommentClient
+    from video_watch.providers.bilibili.comment_verify import CommentVisibilityVerifier
     from video_watch.providers.douyin import (
         BrowserXhrTransport,
         DouyinDmClient,
@@ -522,6 +524,7 @@ class VideoWatchPlugin(Star):
         self.bili_auth: BilibiliAuthManager | None = None
         self.bili_http_client: BilibiliHttpClient | None = None
         self.bili_comment_client: BilibiliCommentClient | None = None
+        self.comment_verifier: CommentVisibilityVerifier | None = None
         self.bili_dm_client: Any = None
         self._bili_cookie_task: asyncio.Task[Any] | None = None
         self._bili_cookie_startup_delay_s: float = 3.0
@@ -708,6 +711,10 @@ class VideoWatchPlugin(Star):
         self.reactive.bridge = self.bridge  # type: ignore[attr-defined]
         self.reactive.topic_synthesizer = self.topic_synthesizer  # type: ignore[attr-defined]
 
+        self.comment_verifier = CommentVisibilityVerifier(
+            self.bili_comment_client,
+            store=self.store,
+        )
         self.proactive = ProactiveBrowseOrchestrator(
             http_transport=self.http_transport,
             browser_transport=self.browser_transport,
@@ -719,6 +726,8 @@ class VideoWatchPlugin(Star):
             proactive_config=self.proactive_config,
             dm_client=self.dm_client,
             bili_dm_client=None,
+            bili_comment_client=self.bili_comment_client,
+            comment_verifier=self.comment_verifier,
             role_gate=self.role_gate,
         )
         self.proactive.topic_synthesizer = self.topic_synthesizer  # type: ignore[attr-defined]
@@ -895,6 +904,7 @@ class VideoWatchPlugin(Star):
             ("Douyin browser transport", self.browser_transport),
             ("Douyin shared browser", self.shared_browser),
             ("Douyin HTTP transport", self.http_transport),
+            ("Bilibili comment verifier", self.comment_verifier),
             ("Bilibili comment client", self.bili_comment_client),
             ("Bilibili HTTP client", self.bili_http_client),
             ("Bilibili auth manager", self.bili_auth),

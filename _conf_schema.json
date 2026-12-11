@@ -589,6 +589,51 @@
         "type": "string",
         "_special": "select_provider",
         "default": ""
+      },
+      "bili_fav_folder_ids": {
+        "description": "B 站收藏夹投喂池（收藏夹 ID 或链接列表）",
+        "hint": "填写一个或多个公开/可访问的 B 站收藏夹 media_id（如 1234567890）或收藏夹链接，自主刷片时会高优先级从中抽片观看并自动跳过已失效视频。",
+        "type": "list",
+        "items": {
+          "type": "string"
+        },
+        "default": []
+      },
+      "enable_bili_comment_at_share": {
+        "description": "高分 B 站视频评论区真 @ 主人分享（需专用小号）",
+        "hint": "默认关闭。开启后，当自主刷到达到下方最低评分的 B 站视频时，在严格受角色状态门禁与每日硬上限约束下，携带 at_name_to_mid + plat=1 在视频评论区发送真实 @ 提醒。",
+        "type": "bool",
+        "default": false
+      },
+      "bili_comment_at_owner_mid": {
+        "description": "评论区真 @ 主人的 B 站 UID",
+        "hint": "填写主人本人的 B 站纯数字 UID（用于精确构造 at_name_to_mid，绝不按昵称盲搜路人）。",
+        "type": "string",
+        "default": ""
+      },
+      "bili_comment_at_owner_name": {
+        "description": "评论区真 @ 主人的精确 B 站昵称",
+        "hint": "必须与主人 B 站个人主页显示的昵称一字不差，否则 B 站客户端不会触发真实 @ 通知。",
+        "type": "string",
+        "default": ""
+      },
+      "bili_comment_at_min_score": {
+        "description": "触发评论区真 @ 分享的最低评分",
+        "hint": "仅当角色对该 B 站视频的自主评分达到该阈值（默认 8.5）时才触发评论区 @ 分享。",
+        "type": "float",
+        "default": 8.5
+      },
+      "bili_comment_at_daily_limit": {
+        "description": "每日评论区主动 @ 分享硬上限",
+        "hint": "默认每日最多 2 条，严格防止高频发评触发 B 站风控（0 表示停发，-1 表示不限制）。",
+        "type": "int",
+        "default": 2
+      },
+      "bili_comment_verify_enabled": {
+        "description": "发评后自动两时点双视角防吞评复核",
+        "hint": "默认开启。评论发出后分别在约 35 秒与 10 分钟通过游客（无 Cookie）+ 登录态双视角 seek_rpid 核验，识别仅自己可见或被折叠并写入审计记录。",
+        "type": "bool",
+        "default": true
       }
     }
   },

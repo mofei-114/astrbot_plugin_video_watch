@@ -68,10 +68,10 @@ def test_unlimited_cap_helpers_and_schema_hints() -> None:
     assert format_cap_display(0) == "0"
     assert format_cap_display(20) == "20"
 
-    # Verify all 16 hard-cap keys in _conf_schema.json mention `-1` and keep options/labels parity
+    # Verify all 17 hard-cap keys in _conf_schema.json mention `-1` and keep options/labels parity
     schema_path = Path(__file__).resolve().parent.parent / "_conf_schema.json"
     schema = json.loads(schema_path.read_text(encoding="utf-8"))
-    assert len(_UNLIMITED_CAP_KEYS) == 16
+    assert len(_UNLIMITED_CAP_KEYS) == 17
     for sec, key in _UNLIMITED_CAP_KEYS:
         item = schema[sec]["items"][key]
         assert "-1" in str(item.get("hint") or ""), f"{sec}.{key} hint missing -1 guidance"
@@ -625,7 +625,7 @@ async def test_web_api_unlimited_caps_validation_status_and_routes(tmp_path: Pat
     req_holder: dict[str, Any] = {"req": _FakeReq(username="admin", body={})}
     api = VideoWatchWebAPI(plugin, request_getter=lambda: req_holder["req"])
     try:
-        assert len(api.route_specs()) == 37
+        assert len(api.route_specs()) == 42
 
         # 1. Save -1 on ALL 15 unlimited cap keys + watchlist -1 -> 0 normalization
         patch: dict[str, dict[str, Any]] = {}

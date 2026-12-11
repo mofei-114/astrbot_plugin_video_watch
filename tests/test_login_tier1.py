@@ -328,7 +328,7 @@ async def test_web_api_tier1_bili_cookie_qr_links_and_push_qq(tmp_path: Path) ->
     api = VideoWatchWebAPI(plugin, request_getter=lambda: req_holder["req"])
 
     try:
-        assert api.register() == 37
+        assert api.register() == 42
         route_map = {r: h for r, h, _m, _d in ctx.registered_web_apis}
         assert f"{API_PREFIX}/auth/bilibili/cookie" in route_map
         assert f"{API_PREFIX}/auth/qr/push-qq" in route_map

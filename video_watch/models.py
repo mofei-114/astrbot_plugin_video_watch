@@ -515,6 +515,7 @@ class VideoDigest:
     persona_affinity: PersonaAffinity = ""
     digest_version: int = 1
     digest_checked_at: float | None = None
+    cover_url: str = ""
 
     def __post_init__(self) -> None:
         if not self.media_key and self.media_id:
@@ -592,6 +593,7 @@ class VideoDigest:
             persona_affinity=normalize_persona_affinity(data.get("persona_affinity")),
             digest_version=max(1, _safe_int(data.get("digest_version"), 1)),
             digest_checked_at=_safe_optional_float(data.get("digest_checked_at")),
+            cover_url=str(data.get("cover_url", "")),
         )
 
     @classmethod

@@ -43,11 +43,15 @@ from ..providers.base import (
     RateLimitError,
     VideoTransportError,
 )
+from ..providers.bilibili.comment_client import build_at_mention_payload
+from ..providers.bilibili.comment_verify import CommentVisibilityVerifier
 from ..providers.bilibili.dm_client import BilibiliDmClient
 from ..providers.bilibili.http_client import (
     BilibiliHttpClient,
     estimate_qq_video_feasibility,
+    parse_bili_fav_folder_id,
 )
+from .interest_profile import InterestProfile
 from ..providers.douyin.browser_xhr import BrowserXhrTransport
 from ..providers.douyin.dm_client import DouyinDmClient
 from ..providers.douyin.http_fast import HttpFastTransport
@@ -201,6 +205,7 @@ class ProactiveConfig:
 
     # Multi-source Bilibili/Douyin organic discovery & quality gates (v1.2.0 / v1.3.1)
     bili_zone_names: list[str] = field(default_factory=list)
+    bili_fav_folder_ids: list[str] = field(default_factory=list)
     enable_bili_rcmd: bool = True
     enable_frequent_up_follow: bool = True
     bili_following_only: bool = False
@@ -210,6 +215,14 @@ class ProactiveConfig:
     enable_watch_heartbeat: bool = False
     pick_provider_id: str = ""
     share_copy_provider_id: str = ""
+
+    # Opt-in Bilibili comment-section real `@` mention owner & dual-view verification
+    enable_bili_comment_at_share: bool = False
+    bili_comment_at_owner_mid: str = ""
+    bili_comment_at_owner_name: str = ""
+    bili_comment_at_min_score: float = 8.5
+    bili_comment_at_daily_limit: int = 2
+    bili_comment_verify_enabled: bool = True
 
     # Role Gate & Write-Back Integration
     allow_silent_browse: bool = True
@@ -378,6 +391,13 @@ class ProactiveConfig:
             multi_share_gap_max_s=gap_max,
             companion_delivery_wait_s=_f(pro, "companion_delivery_wait_s", 35.0, lo=1.0),
             bili_zone_names=_sl(pro, "bili_zone_names", []),
+            bili_fav_folder_ids=list(
+                dict.fromkeys(
+                    fid
+                    for raw_fid in _sl(pro, "bili_fav_folder_ids", [])
+                    if (fid := parse_bili_fav_folder_id(raw_fid))
+                )
+            ),
             enable_bili_rcmd=_b(pro, "enable_bili_rcmd", True),
             enable_frequent_up_follow=_b(pro, "enable_frequent_up_follow", True),
             bili_following_only=_b(pro, "bili_following_only", False),
@@ -387,6 +407,12 @@ class ProactiveConfig:
             enable_watch_heartbeat=_b(pro, "enable_watch_heartbeat", False),
             pick_provider_id=str(pro.get("pick_provider_id") or "").strip(),
             share_copy_provider_id=str(pro.get("share_copy_provider_id") or "").strip(),
+            enable_bili_comment_at_share=_b(pro, "enable_bili_comment_at_share", False),
+            bili_comment_at_owner_mid=str(pro.get("bili_comment_at_owner_mid") or "").strip(),
+            bili_comment_at_owner_name=str(pro.get("bili_comment_at_owner_name") or "").strip(),
+            bili_comment_at_min_score=min(10.0, _f(pro, "bili_comment_at_min_score", 8.5, lo=1.0)),
+            bili_comment_at_daily_limit=parse_cap_int(pro.get("bili_comment_at_daily_limit"), 2, min_positive=0),
+            bili_comment_verify_enabled=_b(pro, "bili_comment_verify_enabled", True),
             allow_silent_browse=allow_silent_raw and not browse_only_when_shareable,
             record_watch_to_companion=record_watch,
             daily_activity_cap=daily_act_cap,
@@ -512,6 +538,7 @@ def score_browse_candidate(
     mood_keywords: list[str] | None = None,
     preferred_platform: str = "any",
     recent_up_count_24h: int = 0,
+    interest_profile: InterestProfile | None = None,
 ) -> tuple[bool, float, str]:
     """Stage 0 metadata triage: filter spam/oversize items and assign a relevance score."""
     if not candidate.media_id:
@@ -577,16 +604,29 @@ def score_browse_candidate(
     if candidate.keyword:
         score += 0.8
 
+    is_fav_feed = str(getattr(candidate, "source_channel", "") or "").strip().lower() == "bili_fav"
+    if is_fav_feed:
+        score += 3.5
+
+    profile_note = ""
+    if interest_profile is not None and not interest_profile.is_empty():
+        delta, profile_note = interest_profile.soft_rank_adjustment(haystack)
+        score = max(0.0, score + delta)
+
     up_penalty = 0.0
     if recent_up_count_24h > 0:
         up_penalty = min(4.0, 1.5 * int(recent_up_count_24h))
         score = max(0.0, score - up_penalty)
 
     reason_parts: list[str] = []
+    if is_fav_feed:
+        reason_parts.append("fav_feed")
     if matched_mood:
         reason_parts.append(f"mood={matched_mood}")
     if matched_interests:
         reason_parts.append(f"interests={matched_interests}")
+    if profile_note:
+        reason_parts.append(profile_note)
     if pref in ("douyin", "bilibili") and candidate.platform == pref:
         reason_parts.append(f"pref={pref}")
     if up_penalty > 0:
@@ -682,6 +722,8 @@ class ProactiveBrowseOrchestrator:
         dm_client: DouyinDmClient | None = None,
         bili_http_client: BilibiliHttpClient | None = None,
         bili_dm_client: BilibiliDmClient | None = None,
+        bili_comment_client: Any | None = None,
+        comment_verifier: CommentVisibilityVerifier | None = None,
         role_gate: RoleBrowseGate | None = None,
         topic_synthesizer: Any | None = None,
         clock: Callable[[], float] | None = None,
@@ -697,6 +739,8 @@ class ProactiveBrowseOrchestrator:
         self.dm_client = dm_client
         self.bili_http_client = bili_http_client
         self.bili_dm_client = bili_dm_client
+        self.bili_comment_client = bili_comment_client
+        self.comment_verifier = comment_verifier
         self.role_gate = role_gate
         self.topic_synthesizer = topic_synthesizer
         self._clock = clock or time.monotonic
@@ -1374,6 +1418,204 @@ class ProactiveBrowseOrchestrator:
         want_qq = pcfg.qq_share_mode != "off"
         return want_douyin, False, want_qq
 
+    async def _safe_load_interest_profile(self) -> InterestProfile:
+        """Load editable persona-driven interest profile from store (fail-open)."""
+        getter = getattr(self.store, "get_interest_profile", None)
+        if not callable(getter):
+            return InterestProfile()
+        try:
+            raw = await getter()
+            return InterestProfile.from_dict(raw if isinstance(raw, Mapping) else None)
+        except Exception as exc:
+            logger.debug("Loading editable interest profile skipped: %s", exc)
+            return InterestProfile()
+
+    async def share_via_bili_comment_at(
+        self,
+        digest: VideoDigest,
+        *,
+        media: VideoMedia | None = None,
+        reason: str = "",
+        bypass_score_floor: bool = False,
+    ) -> ShareTargetOutcome:
+        """Optionally recommend a high-scoring Bilibili video by real `@` mention in its comment section.
+
+        Strictly enforces:
+        - Opt-in toggle + configured numeric `owner_mid` and exact `owner_name`
+        - High-score threshold (`bili_comment_at_min_score`) & daily hard cap
+        - Single-attempt zero-retry POST with `at_name_to_mid` + `plat=1`
+        - Optional two-checkpoint anonymous/logged-in shadowban verification
+        """
+        pcfg = self.proactive_config
+        if not pcfg.enable_bili_comment_at_share:
+            return ShareTargetOutcome(
+                target_redacted="bili_comment_at",
+                channel="bili_comment_at",
+                accepted=False,
+                skipped=True,
+                reason="disabled",
+            )
+        if _digest_platform(digest) != "bilibili":
+            return ShareTargetOutcome(
+                target_redacted="bili_comment_at",
+                channel="bili_comment_at",
+                accepted=False,
+                skipped=True,
+                reason="non_bilibili_video",
+            )
+        if self.bili_comment_client is None:
+            return ShareTargetOutcome(
+                target_redacted="bili_comment_at",
+                channel="bili_comment_at",
+                accepted=False,
+                skipped=True,
+                reason="comment_client_unavailable",
+            )
+
+        owner_mid = str(pcfg.bili_comment_at_owner_mid or "").strip()
+        owner_name = str(pcfg.bili_comment_at_owner_name or "").strip()
+        if not owner_mid.isdigit() or not owner_name:
+            return ShareTargetOutcome(
+                target_redacted="bili_comment_at",
+                channel="bili_comment_at",
+                accepted=False,
+                skipped=True,
+                reason="owner_mid_or_name_missing",
+            )
+
+        score = getattr(digest, "self_score", None)
+        if not bypass_score_floor and (score is None or float(score) < float(pcfg.bili_comment_at_min_score)):
+            return ShareTargetOutcome(
+                target_redacted=redact_identifier(owner_mid),
+                channel="bili_comment_at",
+                accepted=False,
+                skipped=True,
+                reason="below_comment_at_min_score",
+            )
+
+        daily_cap = int(pcfg.bili_comment_at_daily_limit)
+        if not is_unlimited_cap(daily_cap):
+            if daily_cap <= 0:
+                return ShareTargetOutcome(
+                    target_redacted=redact_identifier(owner_mid),
+                    channel="bili_comment_at",
+                    accepted=False,
+                    skipped=True,
+                    reason="daily_cap_zero",
+                )
+            count_fn = getattr(self.store, "count_comment_verifications_today", None)
+            if callable(count_fn):
+                try:
+                    used = int(await count_fn())
+                    if used >= daily_cap:
+                        return ShareTargetOutcome(
+                            target_redacted=redact_identifier(owner_mid),
+                            channel="bili_comment_at",
+                            accepted=False,
+                            skipped=True,
+                            reason=f"daily_cap_reached({used}/{daily_cap})",
+                        )
+                except Exception:
+                    pass
+
+        oid = int(getattr(media, "aid", 0) or 0) if media is not None else 0
+        if oid <= 0 and self.bili_http_client is not None and digest.media_id:
+            try:
+                fetched = await self.bili_http_client.fetch_media(
+                    digest.media_id,
+                    include_comments=False,
+                    include_subtitles=False,
+                    include_danmaku=False,
+                )
+                oid = int(getattr(fetched, "aid", 0) or 0)
+            except Exception:
+                oid = 0
+        if oid <= 0:
+            return ShareTargetOutcome(
+                target_redacted=redact_identifier(owner_mid),
+                channel="bili_comment_at",
+                accepted=False,
+                reason="missing_video_aid",
+            )
+
+        note_body = (
+            str(getattr(digest, "taste_reason", "") or "").strip()
+            or str(getattr(digest, "impression", "") or "").strip()
+            or str(reason or "").strip()
+            or "这个视频挺有意思，快来看看！"
+        )
+        try:
+            final_msg, at_map = build_at_mention_payload(
+                note_body,
+                owner_mid=owner_mid,
+                owner_name=owner_name,
+            )
+        except ValueError as exc:
+            return ShareTargetOutcome(
+                target_redacted=redact_identifier(owner_mid),
+                channel="bili_comment_at",
+                accepted=False,
+                reason=str(exc),
+            )
+
+        res = await self.bili_comment_client.post_video_comment(
+            oid=oid,
+            message=final_msg,
+            reply_type=1,
+            uri=_digest_canonical_url(digest),
+            at_name_to_mid=at_map,
+        )
+        if not isinstance(res, Mapping) or not res.get("ok"):
+            return ShareTargetOutcome(
+                target_redacted=redact_identifier(owner_mid),
+                channel="bili_comment_at",
+                accepted=False,
+                reason=str((res or {}).get("status") or (res or {}).get("error") or "post_failed"),
+            )
+
+        rpid = int(res.get("rpid") or 0)
+        at_verified = bool(res.get("at_verified_in_response", False))
+        if rpid > 0:
+            if pcfg.bili_comment_verify_enabled:
+                verifier = self.comment_verifier
+                if verifier is None:
+                    verifier = CommentVisibilityVerifier(
+                        self.bili_comment_client,
+                        store=self.store,
+                    )
+                    self.comment_verifier = verifier
+                verifier.schedule_verification(
+                    oid=oid,
+                    rpid=rpid,
+                    reply_type=1,
+                    bvid=digest.media_id,
+                    owner_mid=owner_mid,
+                    at_verified=at_verified,
+                )
+            elif callable(getattr(self.store, "upsert_comment_verification", None)):
+                try:
+                    await self.store.upsert_comment_verification(
+                        {
+                            "rpid": rpid,
+                            "oid": oid,
+                            "reply_type": 1,
+                            "bvid": digest.media_id,
+                            "owner_mid": owner_mid,
+                            "at_verified": at_verified,
+                            "status": "posted",
+                            "note": "verify_disabled",
+                        }
+                    )
+                except Exception:
+                    pass
+
+        return ShareTargetOutcome(
+            target_redacted=redact_identifier(owner_mid),
+            channel="bili_comment_at",
+            accepted=True,
+            reason=f"posted_rpid={rpid}:at_verified={at_verified}",
+        )
+
     async def deliver_cross_channel_share(
         self,
         digest: VideoDigest,
@@ -1799,6 +2041,21 @@ class ProactiveBrowseOrchestrator:
             total_skipped += qq_out.skipped_count
             total_failed += qq_out.failed_count
             combined_outcomes.extend(qq_out.outcomes)
+
+        if digest_plat == "bilibili" and self.proactive_config.enable_bili_comment_at_share and channel_override in ("all", "bilibili"):
+            at_outcome = await self.share_via_bili_comment_at(
+                digest,
+                media=media,
+                reason=reason,
+                bypass_score_floor=administrator_test,
+            )
+            if not at_outcome.skipped:
+                active_channels.append("bili_comment_at")
+                combined_outcomes.append(at_outcome)
+                if at_outcome.accepted:
+                    total_delivered += 1
+                else:
+                    total_failed += 1
 
         channel_label = "+".join(active_channels) if active_channels else "none"
         if total_delivered > 0:
@@ -2845,6 +3102,11 @@ class ProactiveBrowseOrchestrator:
                 else:
                     notes.append("当前 B 站客户端未启用关注动态接口，跳过非关注来源")
             else:
+                if (
+                    self.proactive_config.bili_fav_folder_ids
+                    and callable(getattr(bili, "fetch_fav_folder_videos", None))
+                ):
+                    primary_bili_pool.append(("fav", 2.2))
                 if "following" in sources and callable(
                     getattr(bili, "fetch_following_videos", None)
                 ):
@@ -2893,6 +3155,22 @@ class ProactiveBrowseOrchestrator:
                     notes.append(f"B站关注动态风控冷却（{exc}）")
                 except Exception as exc:
                     notes.append(f"B站关注动态拉取失败：{exc}")
+            elif src_name == "fav":
+                folder_ids = list(self.proactive_config.bili_fav_folder_ids)
+                if not folder_ids:
+                    continue
+                for fid in folder_ids:
+                    if not _consume_bili_budget(1):
+                        break
+                    try:
+                        used_sources.add("fav")
+                        fav_items = await bili.fetch_fav_folder_videos(fid, limit=limit)
+                        candidates.extend(fav_items)
+                    except RateLimitError as exc:
+                        notes.append(f"B站收藏夹风控冷却（{exc}）")
+                        break
+                    except Exception as exc:
+                        notes.append(f"B站收藏夹 {fid} 拉取跳过：{exc}")
             elif src_name == "rcmd":
                 if not _consume_bili_budget(1):
                     continue
@@ -3602,6 +3880,11 @@ class ProactiveBrowseOrchestrator:
                 (media.author.uid if media is not None else "")
                 or (getattr(cand, "up_mid", "") if cand is not None else "")
             )
+        if not getattr(digest, "cover_url", ""):
+            digest.cover_url = (
+                (getattr(media, "cover_url", "") if media is not None else "")
+                or (getattr(cand, "cover_url", "") if cand is not None else "")
+            )
 
     def _is_strict_bili_following_mode(self) -> bool:
         """Return True when Bilibili discovery must stay strictly inside the following list."""
@@ -3985,7 +4268,15 @@ class ProactiveBrowseOrchestrator:
                 not share_unlimited
                 and (self.proactive_config.daily_share_limit == 0 or remaining_share_cap <= 0)
             )
+            interest_profile = await self._safe_load_interest_profile()
             persona_taste_profile = await self._safe_build_persona_taste_profile()
+            profile_prompt_sup = interest_profile.to_prompt_summary()
+            if profile_prompt_sup:
+                persona_taste_profile = (
+                    f"{persona_taste_profile}\n{profile_prompt_sup}"
+                    if persona_taste_profile
+                    else profile_prompt_sup
+                )
 
             # ---- Watchlist Priority (user-recommended videos watched FIRST!) ----
             if not keyword.strip() and pending_watchlist:
@@ -4045,7 +4336,7 @@ class ProactiveBrowseOrchestrator:
                 if (
                     cand_up_mid
                     and cand_up_mid in skipped_ups
-                    and cand.source_channel not in ("watchlist", "frequent_up", "manual")
+                    and cand.source_channel not in ("watchlist", "frequent_up", "manual", "bili_fav")
                 ):
                     continue
 
@@ -4074,17 +4365,30 @@ class ProactiveBrowseOrchestrator:
                     mood_keywords=mood_keywords,
                     preferred_platform=platform_pref,
                     recent_up_count_24h=recent_up_counts.get(cand_up_mid, 0) if cand_up_mid else 0,
+                    interest_profile=interest_profile,
                 )
                 if not ok:
-                    await self.store.mark_skipped(
-                        mkey,
-                        platform=cand.platform,
-                        reason=score_reason,
-                        media_type=cand.media_type,
-                        source_channel=cand.source_channel,
-                        content_hash=chash,
-                        desc=cand.title or cand.desc,
-                    )
+                    try:
+                        await self.store.mark_skipped(
+                            mkey,
+                            platform=cand.platform,
+                            reason=score_reason,
+                            media_type=cand.media_type,
+                            source_channel=cand.source_channel,
+                            content_hash=chash,
+                            desc=cand.title or cand.desc,
+                            cover_url=getattr(cand, "cover_url", ""),
+                        )
+                    except TypeError:
+                        await self.store.mark_skipped(
+                            mkey,
+                            platform=cand.platform,
+                            reason=score_reason,
+                            media_type=cand.media_type,
+                            source_channel=cand.source_channel,
+                            content_hash=chash,
+                            desc=cand.title or cand.desc,
+                        )
                     continue
 
                 cand.triage_score = score
@@ -4592,6 +4896,7 @@ class ProactiveBrowseOrchestrator:
                 title=cand.title,
                 desc=cand.desc,
                 share_url=cand.share_url,
+                cover_url=getattr(cand, "cover_url", ""),
             )
         except TypeError:
             await self.store.record_discovered(
@@ -4636,26 +4941,46 @@ class ProactiveBrowseOrchestrator:
             ):
                 mark_failed_fn = getattr(self.store, "mark_failed", None)
                 if callable(mark_failed_fn):
-                    await mark_failed_fn(
-                        cand.media_key,
-                        platform=cand.platform,
-                        error="metadata_only_uncacheable",
-                        media_type=cand.media_type,
-                        source_channel=cand.source_channel,
-                    )
+                    try:
+                        await mark_failed_fn(
+                            cand.media_key,
+                            platform=cand.platform,
+                            error="metadata_only_uncacheable",
+                            media_type=cand.media_type,
+                            source_channel=cand.source_channel,
+                            cover_url=getattr(cand, "cover_url", ""),
+                        )
+                    except TypeError:
+                        await mark_failed_fn(
+                            cand.media_key,
+                            platform=cand.platform,
+                            error="metadata_only_uncacheable",
+                            media_type=cand.media_type,
+                            source_channel=cand.source_channel,
+                        )
                 logger.info(
                     "Marked uncacheable metadata_only watch %s for retry backoff",
                     cand.media_key,
                 )
             return watch_res
         except Exception as exc:
-            await self.store.mark_failed(
-                cand.media_key,
-                platform=cand.platform,
-                error=str(exc),
-                media_type=cand.media_type,
-                source_channel=cand.source_channel,
-            )
+            try:
+                await self.store.mark_failed(
+                    cand.media_key,
+                    platform=cand.platform,
+                    error=str(exc),
+                    media_type=cand.media_type,
+                    source_channel=cand.source_channel,
+                    cover_url=getattr(cand, "cover_url", ""),
+                )
+            except TypeError:
+                await self.store.mark_failed(
+                    cand.media_key,
+                    platform=cand.platform,
+                    error=str(exc),
+                    media_type=cand.media_type,
+                    source_channel=cand.source_channel,
+                )
             logger.warning("Proactive watch failed for %s: %s", cand.media_key, exc)
             return None
 

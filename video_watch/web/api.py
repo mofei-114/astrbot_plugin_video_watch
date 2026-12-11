@@ -30,6 +30,7 @@ from astrbot.api import logger
 
 from ..models import UNLIMITED_CAP, is_unlimited_cap
 from ..network import validate_proxy_url
+from .cover_helper import CoverBackfillManager, CoverProxyFetcher
 
 PLUGIN_NAME = "astrbot_plugin_video_watch"
 API_PREFIX = f"/{PLUGIN_NAME}"
@@ -278,12 +279,14 @@ _CONFIG_NUMERIC_BOUNDS: dict[tuple[str, str], tuple[int | float | None, int | fl
     ("memory", "archive_max_importance"): (0.0, 2.0),
     ("proactive", "watchlist_ttl_hours"): (0, 8760),
     ("proactive", "watchlist_nudge_lead_hours"): (0, 720),
+    ("proactive", "bili_comment_at_min_score"): (1.0, 10.0),
     ("role_gate", "min_promote_score"): (0.0, 10.0),
 }
 
 _UNLIMITED_CAP_KEYS: dict[tuple[str, str], tuple[int, int | None]] = {
     ("proactive", "daily_watch_limit"): (1, None),
     ("proactive", "daily_share_limit"): (0, None),
+    ("proactive", "bili_comment_at_daily_limit"): (0, 20),
     ("comment_interact", "daily_reply_limit"): (0, None),
     ("role_gate", "daily_activity_cap"): (0, 50),
     ("proactive", "max_shares_per_session"): (1, None),
@@ -731,7 +734,7 @@ def _extract_provider_info(prov: Any, *, active_id: str = "") -> dict[str, Any]:
 
 
 class VideoWatchWebAPI:
-    """Owns and registers all 34 Dashboard Web API routes for `astrbot_plugin_video_watch`."""
+    """Owns and registers all 42 Dashboard Web API routes for `astrbot_plugin_video_watch`."""
 
     def __init__(
         self,
@@ -745,6 +748,8 @@ class VideoWatchWebAPI:
         self._bili_qr_sessions: dict[str, dict[str, Any]] = {}
         self._douyin_qr_sessions: dict[str, dict[str, Any]] = {}
         self._ui_theme_fallback: dict[str, str] = {}
+        self._cover_proxy = CoverProxyFetcher()
+        self._cover_backfill = CoverBackfillManager()
         self._schema_defaults, self._allowed_keys, self._schema_meta = _load_schema_defaults()
 
     # ------------------------------------------------------------------
@@ -774,10 +779,12 @@ class VideoWatchWebAPI:
             (f"{API_PREFIX}/test/role-gate", self.api_test_role_gate, ["POST"], "Preview LLM role-state browse gate judgment"),
             (f"{API_PREFIX}/breaker/reset", self.api_breaker_reset, ["POST"], "Reset circuit breaker"),
             (f"{API_PREFIX}/history", self.api_history, ["GET"], "List watched/shared video history"),
+            (f"{API_PREFIX}/history/cover-proxy", self.api_history_cover_proxy, ["GET"], "Fetch allowlisted video cover thumbnail via same-origin proxy"),
             (f"{API_PREFIX}/history/search", self.api_history_search, ["GET"], "Search watched video memory via FTS5 & optional embeddings"),
             (f"{API_PREFIX}/history/pin", self.api_history_pin, ["POST"], "Pin or unpin a watched video memory"),
             (f"{API_PREFIX}/history/refresh-candidates", self.api_history_refresh_candidates, ["GET"], "List aged low-quality video memories eligible for refresh"),
             (f"{API_PREFIX}/history/refresh", self.api_history_refresh, ["POST"], "Re-fetch and refresh a single video memory digest"),
+            (f"{API_PREFIX}/history/retry", self.api_history_retry, ["POST"], "One-click retry a failed or watched video record with live timing"),
             (f"{API_PREFIX}/history/rejected", self.api_history_rejected, ["GET"], "List gate-rejected video memories and dual-gate audit trail"),
             (f"{API_PREFIX}/history/restore", self.api_history_restore, ["POST"], "Restore a retained gate-rejected video memory"),
             (f"{API_PREFIX}/history/archive", self.api_history_archive, ["POST"], "Preview or archive cold low-importance video memories"),
@@ -787,13 +794,16 @@ class VideoWatchWebAPI:
             (f"{API_PREFIX}/watchlist/add", self.api_watchlist_add, ["POST"], "Add URL, BV ID, or topic to watchlist"),
             (f"{API_PREFIX}/watchlist/delete", self.api_watchlist_delete, ["POST"], "Delete a watchlist item by ID"),
             (f"{API_PREFIX}/taste", self.api_taste, ["GET"], "Read 7-day watch taste profile and 30-day skipped UPs"),
+            (f"{API_PREFIX}/taste/profile", self.api_get_interest_profile, ["GET"], "Read editable persona-driven interest profile"),
+            (f"{API_PREFIX}/taste/profile", self.api_save_interest_profile, ["POST"], "Save or merge editable persona-driven interest profile"),
+            (f"{API_PREFIX}/taste/profile/draft", self.api_draft_interest_profile, ["POST"], "Generate candidate interest entries from active persona"),
             (f"{API_PREFIX}/comment-interact/status", self.api_comment_interact_status, ["GET"], "Read Bilibili comment @-interact status and history"),
             (f"{API_PREFIX}/comment-interact/run", self.api_comment_interact_run, ["POST"], "Trigger one-shot Bilibili comment @-interact poll or dry-run"),
             (f"{API_PREFIX}/ui/theme", self.api_set_ui_theme, ["POST"], "Persist dashboard UI theme preference"),
         ]
 
     def register(self) -> int:
-        """Register all 37 routes on `plugin.context.register_web_api()`."""
+        """Register all 42 routes on `plugin.context.register_web_api()`."""
         ctx = getattr(self.plugin, "context", None)
         register_fn = getattr(ctx, "register_web_api", None) if ctx is not None else None
         if not callable(register_fn):
@@ -819,6 +829,7 @@ class VideoWatchWebAPI:
 
     def unregister(self) -> int:
         """Remove owned routes from `context.registered_web_apis` for clean hot-reload."""
+        self._cover_backfill.cancel_all()
         if not self._registered_routes:
             return 0
         ctx = getattr(self.plugin, "context", None)
@@ -3238,6 +3249,26 @@ class VideoWatchWebAPI:
         plat_filter = platform if platform in ("douyin", "bilibili") else None
         sort_raw = self._query_param("sort", "recent").strip().lower() or "recent"
         sort_mode = "ranked" if sort_raw == "ranked" else "recent"
+        state_raw = self._query_param("state", "all").strip().lower()
+        state_filter = state_raw if state_raw in ("discovered", "watched", "shared", "skipped", "failed") else None
+        affinity_raw = self._query_param("affinity", "all").strip().lower()
+        affinity_filter = affinity_raw if affinity_raw in ("love", "like", "neutral", "dislike") else None
+        source_raw = self._query_param("source", "all").strip().lower()
+        source_filter = source_raw if source_raw and source_raw != "all" else None
+        min_score: float | None = None
+        max_score: float | None = None
+        raw_min_s = self._query_param("min_score", "").strip()
+        raw_max_s = self._query_param("max_score", "").strip()
+        if raw_min_s:
+            try:
+                min_score = float(raw_min_s)
+            except ValueError:
+                min_score = None
+        if raw_max_s:
+            try:
+                max_score = float(raw_max_s)
+            except ValueError:
+                max_score = None
         try:
             limit = max(1, min(1000, int(self._query_param("limit", "30") or "30")))
         except ValueError:
@@ -3248,9 +3279,33 @@ class VideoWatchWebAPI:
             return _ok({"items": [], "sort": sort_mode, "total": 0, "all_total": 0, "limit": limit, "has_more": False})
 
         try:
-            items = await store.list_history(platform=plat_filter, limit=limit, order_by=sort_mode)
+            items = await store.list_history(
+                platform=plat_filter,
+                limit=limit,
+                order_by=sort_mode,
+                state=state_filter,
+                affinity=affinity_filter,
+                source=source_filter,
+                min_score=min_score,
+                max_score=max_score,
+            )
         except TypeError:
-            items = await store.list_history(platform=plat_filter, limit=limit)
+            try:
+                items = await store.list_history(platform=plat_filter, limit=limit, order_by=sort_mode)
+            except TypeError:
+                items = await store.list_history(platform=plat_filter, limit=limit)
+        bili_client = getattr(self.plugin, "bili_http_client", None)
+        pending_covers = 0
+        if bili_client is not None and items:
+            try:
+                pending_covers = await self._cover_backfill.backfill_items_for_response(
+                    items,
+                    store=store,
+                    bili_http_client=bili_client,
+                )
+            except Exception as exc:
+                logger.debug("[%s] History cover backfill skipped: %s", PLUGIN_NAME, exc)
+
         count_fn = getattr(store, "count_history", None)
         if callable(count_fn):
             total_count = int(await count_fn(platform=plat_filter))
@@ -3266,8 +3321,26 @@ class VideoWatchWebAPI:
                 "all_total": all_total_count,
                 "limit": limit,
                 "has_more": total_count > len(items),
+                "cover_backfill_pending": pending_covers,
             }
         )
+
+    async def api_history_cover_proxy(self) -> dict[str, Any]:
+        """Allowlisted same-origin cover image proxy returning a cached base64 data URI."""
+        self._require_operator()
+        raw_url = self._query_param("url", "").strip()
+        if not raw_url:
+            return _err("缺少封面 URL 参数", code="missing_cover_url")
+        try:
+            payload = await self._cover_proxy.fetch_data_uri(
+                raw_url,
+                config=getattr(self.plugin, "watch_config", None),
+            )
+        except ValueError as exc:
+            return _err(str(exc), code="invalid_cover_url")
+        except Exception as exc:
+            return _err(f"封面拉取失败：{exc}", code="cover_fetch_failed")
+        return _ok(payload)
 
     # ------------------------------------------------------------------
     # 19a–19i. v1.3.0 Memory Search, Pin, Refresh, Rejected/Audit, Archive & Topics
@@ -3327,6 +3400,17 @@ class VideoWatchWebAPI:
             use_embedding=use_embedding,
             embed_fn=embed_fn,
         )
+        bili_client = getattr(self.plugin, "bili_http_client", None)
+        pending_covers = 0
+        if bili_client is not None and items:
+            try:
+                pending_covers = await self._cover_backfill.backfill_items_for_response(
+                    items,
+                    store=store,
+                    bili_http_client=bili_client,
+                )
+            except Exception as exc:
+                logger.debug("[%s] Search cover backfill skipped: %s", PLUGIN_NAME, exc)
         return _ok(
             {
                 "query": q,
@@ -3336,6 +3420,7 @@ class VideoWatchWebAPI:
                 "top_k": top_k,
                 "fts5_enabled": fts5_enabled,
                 "embedding_enabled": use_embedding,
+                "cover_backfill_pending": pending_covers,
             }
         )
 
@@ -3446,6 +3531,108 @@ class VideoWatchWebAPI:
             else "已重新分析并升级该条视频记忆"
         )
         return _ok(payload, message=msg)
+
+    async def api_history_retry(self) -> dict[str, Any]:
+        """One-click retry a failed or watched video record, returning elapsed time & updated card."""
+        self._require_operator()
+        ensure = getattr(self.plugin, "_ensure_initialized", None)
+        if callable(ensure):
+            await ensure()
+
+        body = await self._read_json_body()
+        media_key = str(body.get("media_key") or "").strip()
+        if not media_key:
+            raise ValueError("缺少要重试的视频标识 media_key")
+        depth_raw = str(body.get("depth") or "").strip().lower()
+        depth_arg = depth_raw if depth_raw in ("lean", "standard", "deep") else None
+
+        store = getattr(self.plugin, "store", None)
+        reactive = getattr(self.plugin, "reactive", None)
+        if store is None or not callable(getattr(store, "get_video", None)):
+            return _err("存储服务尚未初始化", code="store_unavailable")
+
+        row = await store.get_video(media_key)
+        if not isinstance(row, Mapping):
+            return _err("未找到对应的历史视频记录", code="video_not_found")
+
+        started = time.perf_counter()
+        row_state = str(row.get("state") or "").strip().lower()
+        reset_fn = getattr(store, "reset_video_for_retry", None)
+        if callable(reset_fn) and row_state == "failed":
+            try:
+                await reset_fn(media_key)
+            except Exception:
+                pass
+
+        # Failed / discovered rows run full watch_ref(force_refresh=True); already-watched rows use refresh_digest(force=True)
+        share_url = str(row.get("share_url") or "").strip()
+        media_id = str(row.get("media_id") or "").strip()
+        platform = "bilibili" if str(row.get("platform") or "").strip().lower() == "bilibili" else "douyin"
+        target_ref = share_url or media_id
+
+        try:
+            if row_state in ("watched", "shared") and reactive is not None and callable(getattr(reactive, "refresh_digest", None)):
+                res = await reactive.refresh_digest(
+                    media_key,
+                    reason="webui_retry",
+                    force=True,
+                    depth=depth_arg,
+                )
+                elapsed_s = round(max(0.01, time.perf_counter() - started), 2)
+                if not isinstance(res, Mapping) or res.get("ok") is False:
+                    err_msg = str((res or {}).get("error") or (res or {}).get("reason") or "重试失败")
+                    return _err(err_msg, code="retry_failed", data={"media_key": media_key, "elapsed_s": elapsed_s})
+            elif reactive is not None and callable(getattr(reactive, "watch_ref", None)) and target_ref:
+                watch_res = await reactive.watch_ref(
+                    target_ref,
+                    depth=depth_arg,
+                    force_refresh=True,
+                    source_channel=str(row.get("source_channel") or "webui_retry"),
+                    collect_thumbs=False,
+                )
+                elapsed_s = round(max(0.01, time.perf_counter() - started), 2)
+                digest = getattr(watch_res, "digest", None)
+                if digest is None or not getattr(digest, "cacheable", True):
+                    return _err(
+                        "重试仍未能完成完整画面理解",
+                        code="retry_uncacheable",
+                        data={"media_key": media_key, "elapsed_s": elapsed_s},
+                    )
+            else:
+                return _err("视频观看服务尚未就绪", code="watch_unavailable")
+        except Exception as exc:
+            elapsed_s = round(max(0.01, time.perf_counter() - started), 2)
+            mark_failed = getattr(store, "mark_failed", None)
+            if callable(mark_failed) and row_state == "failed":
+                try:
+                    await mark_failed(media_key, platform=platform, error=str(exc))
+                except Exception:
+                    pass
+            return _err(
+                f"重试观看失败：{exc}",
+                code="retry_failed",
+                data={"media_key": media_key, "elapsed_s": elapsed_s},
+            )
+
+        updated_item: dict[str, Any] | None = None
+        if callable(getattr(store, "list_history", None)):
+            try:
+                hist = await store.list_history(platform=platform, limit=200)
+                for h in hist:
+                    if str(h.get("media_key") or "") == media_key:
+                        updated_item = h
+                        break
+            except Exception:
+                updated_item = None
+
+        return _ok(
+            {
+                "media_key": media_key,
+                "elapsed_s": elapsed_s,
+                "item": updated_item,
+            },
+            message=f"重试成功（用时 {elapsed_s:.1f}s）",
+        )
 
     async def api_history_rejected(self) -> dict[str, Any]:
         self._require_operator()
@@ -3863,6 +4050,154 @@ class VideoWatchWebAPI:
         return _ok(payload)
 
     # ------------------------------------------------------------------
+    # 23a–23c. GET/POST /taste/profile & POST /taste/profile/draft
+    # ------------------------------------------------------------------
+
+    async def _read_active_persona_taste(self) -> dict[str, str]:
+        active: dict[str, str] = {"persona_name": "", "profile_text": "", "source": ""}
+        bridge = getattr(self.plugin, "bridge", None)
+        if bridge is None:
+            return active
+        build_async = getattr(bridge, "build_persona_taste_profile_async", None)
+        build_sync = getattr(bridge, "build_persona_taste_profile", None)
+        try:
+            raw_pt: Any = None
+            if callable(build_async):
+                raw_pt = await build_async()
+            elif callable(build_sync):
+                raw_pt = build_sync()
+            if isinstance(raw_pt, Mapping):
+                active = {
+                    "persona_name": str(raw_pt.get("persona_name") or ""),
+                    "profile_text": str(raw_pt.get("profile_text") or ""),
+                    "source": str(raw_pt.get("source") or ""),
+                }
+        except Exception as exc:
+            logger.debug("Reading active persona taste failed: %s", exc)
+        return active
+
+    async def api_get_interest_profile(self) -> dict[str, Any]:
+        self._require_operator()
+        ensure = getattr(self.plugin, "_ensure_initialized", None)
+        if callable(ensure):
+            await ensure()
+        from ..companion.interest_profile import InterestProfile
+
+        store = getattr(self.plugin, "store", None)
+        raw_profile: Mapping[str, Any] | None = None
+        if store is not None and callable(getattr(store, "get_interest_profile", None)):
+            try:
+                raw_profile = await store.get_interest_profile()
+            except Exception:
+                raw_profile = None
+        profile = InterestProfile.from_dict(raw_profile)
+        active_persona = await self._read_active_persona_taste()
+        return _ok(
+            {
+                "profile": profile.to_dict(),
+                "prompt_preview": profile.to_prompt_summary(),
+                "active_persona_taste": active_persona,
+            }
+        )
+
+    async def api_save_interest_profile(self) -> dict[str, Any]:
+        self._require_operator()
+        ensure = getattr(self.plugin, "_ensure_initialized", None)
+        if callable(ensure):
+            await ensure()
+        from ..companion.interest_profile import InterestProfile
+
+        store = getattr(self.plugin, "store", None)
+        if store is None or not callable(getattr(store, "save_interest_profile", None)):
+            return _err("存储服务尚未初始化", code="store_unavailable")
+
+        body = await self._read_json_body()
+        mode = str(body.get("mode") or "replace").strip().lower()
+        if mode not in ("replace", "merge"):
+            raise ValueError("mode 必须为 replace 或 merge")
+
+        for bucket_key in ("interests", "dislikes", "explore_seeds"):
+            if bucket_key in body and body[bucket_key] is not None and not isinstance(body[bucket_key], list):
+                raise ValueError(f"{bucket_key} 必须为列表")
+
+        if mode == "merge":
+            existing_raw = (
+                await store.get_interest_profile()
+                if callable(getattr(store, "get_interest_profile", None))
+                else {}
+            )
+            existing = InterestProfile.from_dict(existing_raw if isinstance(existing_raw, Mapping) else None)
+            profile = existing.merge_draft_entries(
+                interests=body.get("interests") or (),
+                dislikes=body.get("dislikes") or (),
+                explore_seeds=body.get("explore_seeds") or (),
+                persona_name=str(body.get("persona_name") or ""),
+            )
+        else:
+            profile = InterestProfile.from_dict(
+                {
+                    "interests": body.get("interests") or [],
+                    "dislikes": body.get("dislikes") or [],
+                    "explore_seeds": body.get("explore_seeds") or [],
+                    "persona_name": str(body.get("persona_name") or ""),
+                    "updated_at": time.time(),
+                }
+            )
+
+        saved = await store.save_interest_profile(profile.to_dict())
+        return _ok(
+            {
+                "profile": saved,
+                "prompt_preview": profile.to_prompt_summary(),
+                "mode": mode,
+            },
+            message="已追加选中草案到兴趣画像" if mode == "merge" else "已保存人设兴趣画像",
+        )
+
+    async def api_draft_interest_profile(self) -> dict[str, Any]:
+        self._require_operator()
+        ensure = getattr(self.plugin, "_ensure_initialized", None)
+        if callable(ensure):
+            await ensure()
+        from ..companion.interest_profile import draft_interest_profile_from_persona
+
+        body = await self._read_json_body()
+        active_persona = await self._read_active_persona_taste()
+        persona_text = str(body.get("persona_text") or active_persona.get("profile_text") or "").strip()
+        persona_name = str(body.get("persona_name") or active_persona.get("persona_name") or "").strip()
+        if not persona_text:
+            return _err(
+                "未读取到可用的人设文本（请先配置角色人设或手动输入预览文本）",
+                code="persona_unavailable",
+            )
+
+        cfg = self._build_full_config_view()
+        pro_cfg = cfg.get("proactive", {})
+        slot = str(body.get("provider_id") or pro_cfg.get("pick_provider_id") or "").strip()
+        chat_providers = self._list_chat_providers_raw()
+        eff_pid, _pname, _src = await self._resolve_active_chat_provider(
+            slot_value=slot,
+            providers=chat_providers,
+        )
+        draft = await draft_interest_profile_from_persona(
+            persona_text,
+            persona_name=persona_name,
+            context=getattr(self.plugin, "context", None),
+            provider_id=eff_pid,
+        )
+        total = len(draft["interests"]) + len(draft["dislikes"]) + len(draft["explore_seeds"])
+        if total == 0:
+            return _err("未能从当前人设生成候选条目，请稍后重试或手动添加", code="draft_empty", data={"draft": draft})
+        return _ok(
+            {
+                "draft": draft,
+                "persona_name": persona_name,
+                "count": total,
+            },
+            message=f"已生成 {total} 条候选兴趣草案，请勾选后追加",
+        )
+
+    # ------------------------------------------------------------------
     # 24 & 25. GET /comment-interact/status & POST /comment-interact/run
     # ------------------------------------------------------------------
 
@@ -4008,10 +4343,18 @@ class VideoWatchWebAPI:
         ci_status["web_search_used_today"] = web_search_used_today
         ci_status["web_search_daily_limit"] = web_search_daily_limit
 
+        recent_verifications: list[dict[str, Any]] = []
+        if store is not None and callable(getattr(store, "list_comment_verifications", None)):
+            try:
+                recent_verifications = list(await store.list_comment_verifications(limit=20))
+            except Exception:
+                recent_verifications = []
+
         return _ok(
             {
                 "status": ci_status,
                 "interactions": interactions,
+                "recent_verifications": recent_verifications,
                 "today_replies": today_replies_eff,
                 "daily_reply_limit": daily_reply_limit,
                 "reply_quota_remaining": reply_quota_remaining,

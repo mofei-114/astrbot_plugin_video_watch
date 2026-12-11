@@ -46,7 +46,9 @@ from video_watch.providers.douyin.shared_browser import (
     _import_patchright_async,
     _is_douyin_qrcode_response_url,
     _parse_douyin_profile_probe_json,
+    _read_loopback_cdp_endpoint,
     _render_qr_url_png,
+    _validate_loopback_cdp_url,
     build_browser_launch_candidates,
     extract_data_uri_png,
     launch_persistent_browser_context,
@@ -2185,3 +2187,309 @@ async function runWith(setup, runner) {{
         "short_id": "7582910482910482966",
         "source": "store",
     }
+
+
+# ---------------------------------------------------------------------------
+# Issue #25: Loopback CDP Reattach, Disconnect Exponential Backoff & Storm Alert
+# ---------------------------------------------------------------------------
+
+
+def test_read_loopback_cdp_endpoint_and_validation(tmp_path: Path) -> None:
+    profile = tmp_path / "profile_cdp"
+    profile.mkdir(parents=True, exist_ok=True)
+    assert _read_loopback_cdp_endpoint(profile) == ""
+
+    port_file = profile / "DevToolsActivePort"
+    port_file.write_text("9222\n/devtools/browser/abc-123\n", encoding="utf-8")
+    assert _read_loopback_cdp_endpoint(profile) == "http://127.0.0.1:9222"
+
+    for bad in ("", "\n  \n", "0\n/x", "65536\n/x", "-9222", "192.168.1.5:9222", "http://evil.test:9222", "９２２２"):
+        port_file.write_text(bad, encoding="utf-8")
+        assert _read_loopback_cdp_endpoint(profile) == ""
+
+    assert _validate_loopback_cdp_url("http://127.0.0.1:9222") == "http://127.0.0.1:9222"
+    assert _validate_loopback_cdp_url("ws://localhost:9333/devtools/browser/1") != ""
+    assert _validate_loopback_cdp_url("http://[::1]:9222") == "http://[::1]:9222"
+    for unsafe in (
+        "",
+        "http://192.168.1.10:9222",
+        "http://0.0.0.0:9222",
+        "http://example.invalid:9222",
+        "https://127.0.0.1:9222",
+        "http://127.0.0.1",
+        "http://127.0.0.1:70000",
+    ):
+        assert _validate_loopback_cdp_url(unsafe) == ""
+
+
+class _DisconnectableBrowser:
+    def __init__(self, *, connected: bool = True, pid: int = 0) -> None:
+        self.connected = connected
+        self._impl_obj = (
+            types.SimpleNamespace(_process=types.SimpleNamespace(pid=pid)) if pid > 0 else None
+        )
+
+    def is_connected(self) -> bool:
+        return self.connected
+
+
+class _DisconnectableContext(_FakeContext):
+    def __init__(self, cookies: list[dict[str, Any]], *, connected: bool = True, pid: int = 0) -> None:
+        super().__init__(cookies)
+        self.browser = _DisconnectableBrowser(connected=connected, pid=pid)
+        self.closed_called = False
+
+    async def close(self) -> None:
+        self.closed_called = True
+        await super().close()
+
+
+@pytest.mark.asyncio
+async def test_shared_browser_cdp_reconnect_preserves_process_and_generation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    profile = tmp_path / "profile_reattach"
+    profile.mkdir(parents=True, exist_ok=True)
+    (profile / "DevToolsActivePort").write_text("9333\n/devtools/browser/live-1\n", encoding="utf-8")
+
+    launch_calls: list[dict[str, Any]] = []
+    cdp_calls: list[tuple[str, int | None]] = []
+    reap_calls: list[int] = []
+
+    initial_ctx = _DisconnectableContext(
+        cookies=[{"name": "sessionid", "value": "live_sess_cdp"}],
+        connected=True,
+        pid=43210,
+    )
+    reattached_ctx = _DisconnectableContext(
+        cookies=[{"name": "sessionid", "value": "live_sess_cdp"}],
+        connected=True,
+        pid=43210,
+    )
+
+    class _CdpChromium:
+        async def launch_persistent_context(self, **kwargs: Any) -> Any:
+            launch_calls.append(dict(kwargs))
+            return initial_ctx
+
+        async def connect_over_cdp(self, endpoint_url: str, timeout: int | None = None) -> Any:
+            cdp_calls.append((endpoint_url, timeout))
+            return types.SimpleNamespace(contexts=[reattached_ctx])
+
+    class _CdpPwMgr:
+        async def __aenter__(self) -> Any:
+            return types.SimpleNamespace(chromium=_CdpChromium())
+
+        async def __aexit__(self, *_a: Any) -> None:
+            return None
+
+    monkeypatch.setattr(
+        "video_watch.providers.douyin.shared_browser.detect_browser_executables",
+        lambda *_a, **_kw: [],
+    )
+    monkeypatch.setattr(
+        "video_watch.providers.douyin.shared_browser._get_process_create_time",
+        lambda _pid: 12345.0,
+    )
+    monkeypatch.setattr(
+        "video_watch.providers.douyin.shared_browser._is_same_process_alive",
+        lambda pid, ctime=None: pid == 43210 and ctime == 12345.0,
+    )
+
+    cfg = WatchConfig(
+        browser_user_data_dir=str(profile),
+        browser_channel="msedge",
+        browser_headless=True,
+    )
+    mgr = SharedBrowserManager(cfg, playwright_factory=lambda: _CdpPwMgr())
+
+    async def _track_reap() -> None:
+        reap_calls.append(1)
+
+    monkeypatch.setattr(mgr, "_reap_browser_pid", _track_reap)
+
+    async with mgr.temp_tab():
+        pass
+    assert len(launch_calls) == 1
+    assert mgr.context_generation == 1
+    assert mgr._browser_pid == 43210
+    assert mgr._cdp_endpoint == "http://127.0.0.1:9333"
+
+    # Inject stale page handles AND an unsafe non-loopback endpoint (must be rejected in favor of DevToolsActivePort)
+    mgr._chat_page = _FakePage()
+    mgr._login_page = _FakePage()
+    mgr._cdp_endpoint = "http://192.168.1.99:9999"
+    initial_ctx.browser.connected = False
+
+    async with mgr.temp_tab() as tab:
+        assert tab in reattached_ctx.pages
+
+    assert cdp_calls == [("http://127.0.0.1:9333", 5000)]
+    assert len(launch_calls) == 1  # Never relaunched!
+    assert reap_calls == []  # Never killed the live Edge process!
+    assert initial_ctx.closed_called is False
+    assert mgr._context is reattached_ctx
+    assert mgr._chat_page is None and mgr._login_page is None
+    assert mgr.context_generation == 1  # Unchanged on CDP reattach!
+    assert mgr.cdp_reconnected_count == 1
+    assert mgr.disconnect_recycle_count == 0
+    snap = mgr.status_snapshot()
+    assert snap["context_generation"] == 1
+    assert snap["cdp_reconnected_count"] == 1
+    assert snap["disconnect_recycle_count"] == 0
+    assert snap["recent_disconnect_count"] == 0
+    assert snap["disconnect_cooldown_remaining_s"] == 0.0
+    await mgr.close()
+
+
+@pytest.mark.asyncio
+async def test_shared_browser_disconnect_backoff_storm_warning_normal_recycle_and_qr_reset(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = [1000.0]
+    rss_box = [100.0]
+    profile = tmp_path / "plugin_data" / "browser_profile"
+    profile.mkdir(parents=True, exist_ok=True)
+    cache_path = profile.parent / "douyin_cookies.json"
+    cache_path.write_text(
+        json.dumps({"cookies": [{"name": "sessionid", "value": "cached_sess_25"}]}),
+        encoding="utf-8",
+    )
+
+    launched: list[_DisconnectableContext] = []
+
+    async def _launch_fresh(**_kwargs: Any) -> Any:
+        ctx = _DisconnectableContext(cookies=[], connected=True, pid=50000 + len(launched))
+        launched.append(ctx)
+        return ctx
+
+    monkeypatch.setattr(
+        "video_watch.providers.douyin.shared_browser.detect_browser_executables",
+        lambda *_a, **_kw: [],
+    )
+    monkeypatch.setattr(
+        "video_watch.providers.douyin.shared_browser._get_process_create_time",
+        lambda _pid: 100.0,
+    )
+    monkeypatch.setattr(
+        "video_watch.providers.douyin.shared_browser._is_same_process_alive",
+        lambda _pid, _ctime=None: False,
+    )
+
+    warnings: list[str] = []
+    monkeypatch.setattr(
+        "video_watch.providers.douyin.shared_browser.logger.warning",
+        lambda msg, *args: warnings.append(msg % args if args else str(msg)),
+    )
+
+    cfg = WatchConfig(
+        browser_user_data_dir=str(profile),
+        browser_channel="msedge",
+        browser_headless=True,
+        dm_max_rss_mb=500,
+    )
+    mgr = SharedBrowserManager(
+        cfg,
+        playwright_factory=_make_fake_playwright_factory(_launch_fresh),
+        clock=lambda: now[0],
+        rss_provider=lambda: rss_box[0],
+    )
+
+    # 1. Cold start -> context_generation=1 & auto-inject records last_cookie_inject_at
+    async with mgr.temp_tab():
+        pass
+    assert len(launched) == 1
+    assert mgr.context_generation == 1
+    assert mgr.last_cookie_inject_at == 1000.0
+    assert mgr.disconnect_cooldown_remaining_s() == 0.0
+
+    # 2. First browser_disconnected (process dead, no CDP) -> allowed rebuild + 60s cooldown
+    now[0] = 1010.0
+    launched[-1].browser.connected = False
+    async with mgr.temp_tab():
+        pass
+    assert len(launched) == 2
+    assert mgr.context_generation == 2
+    assert mgr.disconnect_recycle_count == 1
+    assert mgr.disconnect_cooldown_remaining_s() == 60.0
+    assert warnings == []
+
+    # 3. Disconnect again inside 60s cooldown -> blocked with BrowserUnavailableError, NO relaunch!
+    now[0] = 1030.0
+    launched[-1].browser.connected = False
+    with pytest.raises(BrowserUnavailableError) as exc_info:
+        async with mgr.temp_tab():
+            pass
+    assert "冷却退避" in str(exc_info.value)
+    assert "40" in str(exc_info.value)
+    assert len(launched) == 2
+    assert mgr._context is None
+
+    # Subsequent call while _context is None and cooldown still active -> still blocked!
+    now[0] = 1045.0
+    with pytest.raises(BrowserUnavailableError) as exc_info2:
+        async with mgr.temp_tab():
+            pass
+    assert "25" in str(exc_info2.value)
+    assert len(launched) == 2
+
+    # 4. After 60s cooldown expires -> rebuild succeeds cleanly
+    now[0] = 1075.0
+    async with mgr.temp_tab():
+        pass
+    assert len(launched) == 3
+    assert mgr.context_generation == 3
+
+    # 5. Disconnect #2 -> 120s backoff
+    now[0] = 1080.0
+    launched[-1].browser.connected = False
+    async with mgr.temp_tab():
+        pass
+    assert mgr.disconnect_recycle_count == 2
+    assert mgr.disconnect_cooldown_remaining_s() == 120.0
+    assert warnings == []
+
+    # 6. Disconnect #3 (within 15m window -> threshold=3) -> 240s backoff + storm warning!
+    now[0] = 1210.0
+    launched[-1].browser.connected = False
+    async with mgr.temp_tab():
+        pass
+    assert mgr.disconnect_recycle_count == 3
+    assert mgr.disconnect_cooldown_remaining_s() == 240.0
+    assert any("频繁断连告警" in w for w in warnings)
+
+    # 7. Disconnect #4 (within 15m window) -> backoff capped at 300s!
+    now[0] = 1460.0
+    launched[-1].browser.connected = False
+    async with mgr.temp_tab():
+        pass
+    assert mgr.disconnect_recycle_count == 4
+    assert mgr.disconnect_cooldown_remaining_s() == 300.0
+    snap = mgr.status_snapshot()
+    assert snap["context_generation"] == mgr.context_generation
+    assert snap["disconnect_recycle_count"] == 4
+    assert snap["recent_disconnect_count"] == 4
+    assert snap["cdp_reconnected_count"] == 0
+    assert snap["disconnect_cooldown_remaining_s"] == 300.0
+
+    # 8. Normal rss_limit recycle during disconnect cooldown MUST NOT be blocked!
+    now[0] = 1470.0
+    prev_launches = len(launched)
+    rss_box[0] = 900.0
+    async with mgr.temp_tab():
+        pass
+    assert len(launched) == prev_launches + 1
+    rss_box[0] = 100.0
+
+    # 9. Explicit recycle() clears cooldown and is NEVER blocked!
+    mgr._disconnect_cooldown_until = now[0] + 200.0
+    await mgr.recycle()
+    assert mgr.disconnect_cooldown_remaining_s() == 0.0
+
+    # 10. Manual capture_login_qr_bytes() resets active disconnect cooldown so user is never blocked!
+    mgr._disconnect_cooldown_until = now[0] + 250.0
+    mgr._context = None
+    _png, qr_res = await mgr.capture_login_qr_bytes()
+    assert qr_res.ok is True
+    assert mgr.disconnect_cooldown_remaining_s() == 0.0
+    await mgr.close()

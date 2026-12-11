@@ -13,6 +13,7 @@ from video_watch.models import DmMessage, WatchConfig
 from video_watch.providers.base import (
     AuthExpiredError,
     BilibiliTransportError,
+    BrowserUnavailableError,
     CaptchaError,
     DouyinTransportError,
     LoginWallError,
@@ -29,6 +30,7 @@ from video_watch.providers.bilibili.dm_adapter import (
     unbind_bilibili_runtime,
 )
 from video_watch.providers.douyin import dm_adapter as douyin_dm_adapter_mod
+from video_watch.providers.douyin.dm_client import DouyinDmClient
 from video_watch.providers.douyin.dm_adapter import (
     DouyinPlatformAdapter,
     bind_shared_runtime,
@@ -538,6 +540,231 @@ async def test_douyin_adapter_poll_error_warn_throttling_and_chinese_hint(
         assert adapter._same_error_streak == 1
         assert len(warns) == 5
         assert "排查提示" in warns[4]
+    finally:
+        await adapter.terminate()
+        unbind_shared_runtime()
+
+
+@pytest.mark.asyncio
+async def test_douyin_dm_client_ensure_chat_ready_rebuild_stabilization_and_login_wall() -> None:
+    from contextlib import asynccontextmanager
+
+    class _FakePage:
+        def __init__(self, url: str = "https://www.douyin.com/chat") -> None:
+            self.url = url
+            self.login_modal = False
+            self.conv_sequence: list[list[dict[str, Any]]] = []
+
+        async def evaluate(self, script: str, args: Any = None) -> Any:
+            if "loginSels" in script:
+                return self.login_modal
+            if self.conv_sequence:
+                return self.conv_sequence.pop(0)
+            return []
+
+    class _FakeSharedBrowser:
+        def __init__(self, page: _FakePage) -> None:
+            self.config = WatchConfig()
+            self.page = page
+            self.is_logged_in = True
+            self.captcha_tripped = False
+            self.self_avatar = ""
+            self.context_generation = 1
+            self.last_cookie_inject_at = 1_700_000_000.0
+            self.cookies_ok = True
+            self.uid_sequence: list[tuple[str, str]] = []
+            self.dm_pinned = False
+
+        def is_closed(self) -> bool:
+            return False
+
+        def set_dm_pinned(self, pinned: bool) -> None:
+            self.dm_pinned = pinned
+
+        async def _page_has_captcha(self, _page: Any) -> str:
+            return ""
+
+        async def _check_login_cookies_locked(self) -> bool:
+            return self.cookies_ok
+
+        async def _read_self_user_info(self, _page: Any) -> tuple[str, str]:
+            if self.uid_sequence:
+                return self.uid_sequence.pop(0)
+            return "", ""
+
+        @asynccontextmanager
+        async def chat_tab(self, ensure_url: bool = True):
+            yield self.page
+
+    # Scenario A: rebuild + cookie injection clears stale conv_cache and waits for /chat list hydration
+    page = _FakePage()
+    page.conv_sequence = [[], [{"idx": 0, "title": "测试好友"}]]
+    mgr = _FakeSharedBrowser(page)
+    mgr.uid_sequence = [("", ""), ("", "")]
+
+    client = DouyinDmClient(mgr, WatchConfig())  # type: ignore[arg-type]
+    client._post_rebuild_ready_wait_s = 1.0
+    client.conv_cache["测试好友"] = ("0:1:100:200", 999)
+    client._peer_nick_cache["200"] = "测试好友"
+
+    assert client.is_ready is False
+    uid, nick = await client.ensure_chat_ready(self_uid_poll_s=0.02)
+    assert (uid, nick) == ("", "")
+    assert client.conv_cache == {}
+    assert client._peer_nick_cache == {}
+    assert client._seen_context_generation == 1
+    assert client.is_ready is True
+
+    # Scenario A2: subsequent generation bump clears cache again and hydrates self_uid immediately
+    mgr.context_generation = 2
+    client.conv_cache["测试好友"] = ("0:1:100:200", 1000)
+    mgr.uid_sequence = [("10086", "测试小号")]
+    assert client.is_ready is False
+    uid2, nick2 = await client.ensure_chat_ready(self_uid_poll_s=0.02)
+    assert (uid2, nick2) == ("10086", "测试小号")
+    assert client.conv_cache == {}
+    assert client._seen_context_generation == 2
+    assert client.is_ready is True
+
+    # reset_session_state resets _seen_context_generation to -1
+    client.reset_session_state()
+    assert client._seen_context_generation == -1
+
+    # Scenario B1: rebuild redirected to sso/login URL -> explicit LoginWallError (does NOT advance generation)
+    mgr.context_generation = 3
+    page.url = "https://sso.douyin.com/login/?next=/chat"
+    with pytest.raises(LoginWallError, match="login wall after browser rebuild"):
+        await client.ensure_chat_ready(self_uid_poll_s=0.02)
+    assert client._seen_context_generation == -1
+
+    # Scenario B2: rebuild stays on /chat but shows visible login modal -> explicit LoginWallError
+    page.url = "https://www.douyin.com/chat"
+    page.login_modal = True
+    with pytest.raises(LoginWallError, match="login wall after browser rebuild"):
+        await client.ensure_chat_ready(self_uid_poll_s=0.02)
+    assert client._seen_context_generation == -1
+
+    # Scenario C: legacy mock shared_browser without context_generation -> 0ms backward compatible path
+    class _LegacySharedBrowser:
+        config = WatchConfig()
+        is_logged_in = True
+        captcha_tripped = False
+        self_avatar = ""
+
+        def is_closed(self) -> bool:
+            return False
+
+        def set_dm_pinned(self, _pinned: bool) -> None:
+            pass
+
+        async def _page_has_captcha(self, _page: Any) -> str:
+            return ""
+
+        async def _check_login_cookies_locked(self) -> bool:
+            return True
+
+        async def _read_self_user_info(self, _page: Any) -> tuple[str, str]:
+            return "99999", "旧桩"
+
+        @asynccontextmanager
+        async def chat_tab(self, ensure_url: bool = True):
+            yield _FakePage()
+
+    legacy_client = DouyinDmClient(_LegacySharedBrowser(), WatchConfig())  # type: ignore[arg-type]
+    legacy_client.conv_cache["旧好友"] = ("0:1:99999:88888", 777)
+    assert legacy_client.is_ready is True
+    assert await legacy_client.ensure_chat_ready() == ("99999", "旧桩")
+    assert "旧好友" in legacy_client.conv_cache
+
+
+@pytest.mark.asyncio
+async def test_douyin_adapter_browser_cooldown_delay_and_recovery(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    unbind_shared_runtime()
+    adapter = DouyinPlatformAdapter(
+        {
+            "id": "douyin_main",
+            "type": "douyin",
+            "enable": True,
+            "watched_conversations": ["测试好友"],
+            "active_poll_seconds": 4,
+            "idle_poll_seconds": 18,
+        },
+        {},
+        asyncio.Queue(),
+    )
+    cooldown_state = {"rem": 65.0}
+    fake_mgr = types.SimpleNamespace(
+        is_logged_in=True,
+        is_shutting_down=False,
+        captcha_tripped=False,
+        set_dm_pinned=lambda _p: None,
+        disconnect_cooldown_remaining_s=lambda: cooldown_state["rem"],
+    )
+    adapter._shared_browser = fake_mgr  # type: ignore[assignment]
+
+    try:
+        # Direct _next_poll_delay floor check for short cooldown vs long cooldown
+        adapter._poll_state = "browser_cooldown"
+        adapter._browser_cooldown_s = 60.0
+        assert adapter._next_poll_delay() == 62.0
+        adapter._browser_cooldown_s = 5.0
+        assert adapter._next_poll_delay() == 18.0  # max(15, 7, idle=18)
+
+        adapter._poll_state = "idle"
+        adapter._reset_poll_error_state()
+
+        # Full run() loop:
+        # 1) BrowserUnavailableError during 65s cooldown -> delay=67s, _consecutive_poll_errors stays 0
+        # 2) BrowserUnavailableError during 120s cooldown -> delay=122s, _consecutive_poll_errors stays 0
+        # 3) BrowserUnavailableError with rem=0 -> normal error handling, _consecutive_poll_errors=1, delay=18s
+        # 4) Recovery poll_once()=0 -> _browser_cooldown_s=0.0, _consecutive_poll_errors=0, delay=18s
+        step = {"idx": 0}
+        delays: list[float] = []
+        states_after: list[tuple[str, float, int]] = []
+
+        async def _fake_poll_once() -> int:
+            idx = step["idx"]
+            step["idx"] += 1
+            if idx == 0:
+                cooldown_state["rem"] = 65.0
+                raise BrowserUnavailableError("冷却退避 65 秒后再重连")
+            if idx == 1:
+                cooldown_state["rem"] = 120.0
+                raise BrowserUnavailableError("冷却退避 120 秒后再重连")
+            if idx == 2:
+                cooldown_state["rem"] = 0.0
+                raise BrowserUnavailableError("browser binary missing")
+            cooldown_state["rem"] = 0.0
+            adapter._poll_state = "idle"
+            return 0
+
+        async def _fake_wait_for(coro: Any, timeout: float) -> Any:
+            coro.close()
+            delays.append(float(timeout))
+            states_after.append(
+                (adapter._poll_state, adapter._browser_cooldown_s, adapter._consecutive_poll_errors)
+            )
+            if step["idx"] >= 4:
+                adapter._stop_event.set()
+                return True
+            raise asyncio.TimeoutError
+
+        monkeypatch.setattr(adapter, "poll_once", _fake_poll_once)
+        monkeypatch.setattr(douyin_dm_adapter_mod.asyncio, "wait_for", _fake_wait_for)
+
+        await adapter.run()
+        assert delays == [67.0, 122.0, 18.0, 18.0]
+        assert states_after == [
+            ("browser_cooldown", 65.0, 0),
+            ("browser_cooldown", 120.0, 0),
+            ("polling", 0.0, 1),
+            ("idle", 0.0, 0),
+        ]
+        assert adapter._browser_cooldown_s == 0.0
+        assert adapter._consecutive_poll_errors == 0
+        assert adapter.status_snapshot()["browser_cooldown_s"] == 0.0
     finally:
         await adapter.terminate()
         unbind_shared_runtime()

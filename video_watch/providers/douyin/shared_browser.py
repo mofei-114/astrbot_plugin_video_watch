@@ -29,6 +29,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from ...models import DmLoginResult, HealthStatus, WatchConfig
 from ...network import resolve_httpx_proxy_kwargs, resolve_playwright_proxy
@@ -1497,6 +1498,54 @@ def _is_same_process_alive(pid: int, expected_create_time: float | None = None) 
     return True
 
 
+def _validate_loopback_cdp_url(raw: str) -> str:
+    """Validate that a CDP URL strictly targets local loopback (`127.0.0.1` / `localhost` / `::1`)."""
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    try:
+        parsed = urlparse(text)
+    except ValueError:
+        return ""
+    if parsed.scheme.lower() not in ("http", "ws"):
+        return ""
+    host = (parsed.hostname or "").strip().lower()
+    if host not in ("127.0.0.1", "localhost", "::1"):
+        return ""
+    try:
+        port = parsed.port
+    except ValueError:
+        return ""
+    if port is None or port < 1 or port > 65535:
+        return ""
+    return text
+
+
+def _read_loopback_cdp_endpoint(profile_dir: Path | str) -> str:
+    """Read a strictly loopback CDP HTTP endpoint from Chromium's `DevToolsActivePort` file.
+
+    Security invariant: ONLY returns `http://127.0.0.1:<port>` for a valid ASCII integer port
+    in `1..65535`; rejects any non-loopback host, URL, or malformed content.
+    """
+    try:
+        port_file = Path(profile_dir) / "DevToolsActivePort"
+        if not port_file.is_file():
+            return ""
+        raw = port_file.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return ""
+    lines = [line.strip() for line in raw.splitlines() if line.strip()]
+    if not lines:
+        return ""
+    first = lines[0]
+    if not (first.isascii() and first.isdigit()):
+        return ""
+    port = int(first)
+    if port < 1 or port > 65535:
+        return ""
+    return f"http://127.0.0.1:{port}"
+
+
 class SharedBrowserManager:
     """Single-instance persistent Patchright + Edge manager shared by Douyin XHR and DM."""
 
@@ -1543,6 +1592,17 @@ class SharedBrowserManager:
         self._last_daily_recycle_date: str = ""
         self._browser_pid: int | None = None
         self._browser_create_time: float | None = None
+        self._cdp_endpoint: str = ""
+        self.context_generation: int = 0
+        self.last_cookie_inject_at: float = 0.0
+        self.disconnect_recycle_count: int = 0
+        self.cdp_reconnected_count: int = 0
+        self._disconnect_recycle_timestamps: list[float] = []
+        self._disconnect_window_s: float = 900.0
+        self._disconnect_backoff_base_s: float = 60.0
+        self._disconnect_backoff_max_s: float = 300.0
+        self._disconnect_storm_threshold: int = 3
+        self._disconnect_cooldown_until: float = 0.0
         self.active_browser_channel: str = ""
         self._effective_headless: bool | None = None
         self._qr_lock_timeout_s: float = 10.0
@@ -1581,6 +1641,19 @@ class SharedBrowserManager:
         self._dm_pinned = bool(pinned)
         if pinned:
             self._cancel_idle_timer()
+
+    def _prune_disconnect_timestamps(self, now_ts: float | None = None) -> int:
+        now = float(self._clock()) if now_ts is None else float(now_ts)
+        window = max(1.0, float(self._disconnect_window_s))
+        cutoff = now - window
+        self._disconnect_recycle_timestamps = [
+            ts for ts in self._disconnect_recycle_timestamps if ts >= cutoff
+        ]
+        return len(self._disconnect_recycle_timestamps)
+
+    def disconnect_cooldown_remaining_s(self) -> float:
+        """Seconds remaining in the post-disconnect rebuild cooldown window (`0.0` if ready)."""
+        return max(0.0, float(self._disconnect_cooldown_until) - float(self._clock()))
 
     def _profile_dir_path(self) -> Path:
         configured = (self.config.browser_user_data_dir or "").strip()
@@ -2021,6 +2094,7 @@ class SharedBrowserManager:
         pw_mgr = self._pw_manager
         self._pw_manager = None
         self._playwright = None
+        self._cdp_endpoint = ""
         self.runs_since_start = 0
         self.active_browser_channel = ""
         self._effective_headless = None
@@ -2083,7 +2157,103 @@ class SharedBrowserManager:
 
         return ""
 
-    async def _ensure_context_locked(self) -> Any:
+    async def _try_reconnect_over_cdp_locked(self) -> Any | None:
+        """Attempt to reattach to an already-alive local browser process via loopback CDP.
+
+        Preserves the same browser process, profile, cookies, and fingerprint without relaunching
+        or killing the process. Strictly restricted to loopback CDP endpoints.
+        """
+        pid = self._browser_pid
+        if pid is None or pid <= 0:
+            return None
+        try:
+            alive = await asyncio.to_thread(_is_same_process_alive, pid, self._browser_create_time)
+        except Exception:
+            alive = False
+        if not alive:
+            return None
+
+        cdp_url = _validate_loopback_cdp_url(self._cdp_endpoint) or _read_loopback_cdp_endpoint(
+            self._profile_dir_path()
+        )
+        if not cdp_url:
+            return None
+
+        owned_pw_mgr: Any = None
+        pw = self._playwright
+        if pw is None:
+            try:
+                factory = self._playwright_factory or _import_patchright_async()
+                owned_pw_mgr = factory()
+                pw = await owned_pw_mgr.__aenter__()
+            except Exception as exc:
+                logger.debug("Local CDP reconnect skipped (Playwright unavailable): %s", exc)
+                if owned_pw_mgr is not None:
+                    try:
+                        await owned_pw_mgr.__aexit__(None, None, None)
+                    except Exception:
+                        pass
+                return None
+
+        connect_fn = getattr(getattr(pw, "chromium", None), "connect_over_cdp", None)
+        if not callable(connect_fn):
+            if owned_pw_mgr is not None:
+                try:
+                    await owned_pw_mgr.__aexit__(None, None, None)
+                except Exception:
+                    pass
+            return None
+
+        try:
+            try:
+                reattached_browser = await connect_fn(cdp_url, timeout=5000)
+            except TypeError:
+                reattached_browser = await connect_fn(cdp_url)
+        except Exception as exc:
+            logger.debug("Local CDP reconnect to %s failed: %s", cdp_url, exc)
+            if owned_pw_mgr is not None:
+                try:
+                    await owned_pw_mgr.__aexit__(None, None, None)
+                except Exception:
+                    pass
+            return None
+
+        contexts = list(getattr(reattached_browser, "contexts", ()) or ())
+        if not contexts:
+            try:
+                close_b = getattr(reattached_browser, "close", None)
+                if callable(close_b):
+                    await close_b()
+            except Exception:
+                pass
+            if owned_pw_mgr is not None:
+                try:
+                    await owned_pw_mgr.__aexit__(None, None, None)
+                except Exception:
+                    pass
+            return None
+
+        reattached_ctx = contexts[0]
+        if owned_pw_mgr is not None:
+            self._pw_manager = owned_pw_mgr
+            self._playwright = pw
+        self._context = reattached_ctx
+        self._chat_page = None
+        self._login_page = None
+        self._cdp_endpoint = cdp_url
+        self.cdp_reconnected_count += 1
+        self._disconnect_cooldown_until = 0.0
+        self._disconnect_recycle_timestamps.clear()
+        logger.info(
+            "Reattached SharedBrowserManager via local CDP without relaunching browser "
+            "(endpoint=%s, pid=%s, count=%d).",
+            cdp_url,
+            pid,
+            self.cdp_reconnected_count,
+        )
+        return reattached_ctx
+
+    async def _ensure_context_locked(self, *, bypass_disconnect_cooldown: bool = False) -> Any:
         if self.is_shutting_down:
             raise BrowserUnavailableError("SharedBrowserManager is shutting down.")
         if not self.config.browser_enabled:
@@ -2093,7 +2263,46 @@ class SharedBrowserManager:
         if self._context is not None and self._rss_provider is None:
             rss_mb = await asyncio.to_thread(self._estimate_rss_mb)
         recycle_reason = self._should_recycle_locked(rss_mb=rss_mb)
-        if recycle_reason:
+        allow_rebuild_now = bool(bypass_disconnect_cooldown)
+
+        if recycle_reason == "browser_disconnected":
+            reattached = await self._try_reconnect_over_cdp_locked()
+            if reattached is None:
+                rem = 0.0 if bypass_disconnect_cooldown else self.disconnect_cooldown_remaining_s()
+                if rem > 0:
+                    logger.info(
+                        "Skipping SharedBrowserManager rebuild after browser_disconnected "
+                        "(cooldown %.1fs remaining).",
+                        rem,
+                    )
+                    await self._teardown_locked()
+                    raise BrowserUnavailableError(
+                        f"共享浏览器刚因断连回收，为避免频繁重建触发抖音安全验证，冷却退避 {int(rem + 0.99)} 秒后再重连"
+                    )
+                now_ts = float(self._clock())
+                self._prune_disconnect_timestamps(now_ts)
+                self._disconnect_recycle_timestamps.append(now_ts)
+                recent_n = len(self._disconnect_recycle_timestamps)
+                self.disconnect_recycle_count += 1
+                cooldown_s = min(
+                    float(self._disconnect_backoff_max_s),
+                    float(self._disconnect_backoff_base_s) * (2 ** min(recent_n - 1, 3)),
+                )
+                self._disconnect_cooldown_until = now_ts + cooldown_s
+                if recent_n >= int(self._disconnect_storm_threshold):
+                    logger.warning(
+                        "SharedBrowserManager 频繁断连告警：近 %.0f 分钟已发生 %d 次 "
+                        "browser_disconnected 回收（累计 %d 次），已进入 %.0fs 冷却退避以防触发抖音风控。",
+                        float(self._disconnect_window_s) / 60.0,
+                        recent_n,
+                        self.disconnect_recycle_count,
+                        cooldown_s,
+                    )
+                allow_rebuild_now = True
+                logger.info("Recycling SharedBrowserManager (%s).", recycle_reason)
+                await self._teardown_locked()
+        elif recycle_reason:
+            allow_rebuild_now = True
             logger.info("Recycling SharedBrowserManager (%s).", recycle_reason)
             await self._teardown_locked()
 
@@ -2110,6 +2319,13 @@ class SharedBrowserManager:
                 self.is_logged_in = False
                 self.account_verified = False
             return self._context
+
+        if not allow_rebuild_now:
+            rem = self.disconnect_cooldown_remaining_s()
+            if rem > 0:
+                raise BrowserUnavailableError(
+                    f"共享浏览器刚因断连回收，为避免频繁重建触发抖音安全验证，冷却退避 {int(rem + 0.99)} 秒后再重连"
+                )
 
         if self._pending_cookie_wipe:
             self._wipe_persisted_profile_cookies()
@@ -2151,6 +2367,8 @@ class SharedBrowserManager:
         self._pw_manager = pw_mgr
         self._playwright = pw
         self._context = ctx
+        self.context_generation += 1
+        self._cdp_endpoint = _read_loopback_cdp_endpoint(profile_dir)
         self.active_browser_channel = active_channel
         self._effective_headless = effective_headless
         self.runs_since_start = 0
@@ -2187,6 +2405,7 @@ class SharedBrowserManager:
                     add_fn = getattr(ctx, "add_cookies", None)
                     if callable(add_fn):
                         await add_fn(cached_cookies)
+                        self.last_cookie_inject_at = float(self._clock())
                         await self._check_login_cookies_locked()
                         logger.info(
                             "Auto-injected %d cached Douyin cookie(s) into fresh browser context.",
@@ -2480,7 +2699,9 @@ class SharedBrowserManager:
         *,
         out_png_path: Path | None = None,
     ) -> tuple[bytes | None, DmLoginResult]:
-        ctx = await self._ensure_context_locked()
+        # Manual interactive QR login should never be blocked by a historical disconnect backoff.
+        self._disconnect_cooldown_until = 0.0
+        ctx = await self._ensure_context_locked(bypass_disconnect_cooldown=True)
 
         if await self._check_login_cookies_locked():
             page = await self._ensure_chat_page_locked(ensure_url=True)
@@ -3158,6 +3379,7 @@ class SharedBrowserManager:
 
     async def recycle(self) -> None:
         async with self.lock:
+            self._disconnect_cooldown_until = 0.0
             await self._teardown_locked()
             if self._dm_pinned and not self.is_shutting_down:
                 await self._ensure_chat_page_locked(ensure_url=True)
@@ -3233,6 +3455,11 @@ class SharedBrowserManager:
             "runs_since_start": self.runs_since_start,
             "last_recycle_at": self.last_recycle_at,
             "rss_mb": round(self._estimate_rss_mb(), 1),
+            "context_generation": self.context_generation,
+            "disconnect_recycle_count": self.disconnect_recycle_count,
+            "recent_disconnect_count": self._prune_disconnect_timestamps(),
+            "cdp_reconnected_count": self.cdp_reconnected_count,
+            "disconnect_cooldown_remaining_s": round(self.disconnect_cooldown_remaining_s(), 1),
         }
 
     async def __aenter__(self) -> SharedBrowserManager:

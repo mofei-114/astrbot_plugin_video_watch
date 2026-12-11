@@ -24,7 +24,12 @@ from pathlib import Path
 from typing import Any
 
 from ...models import DmMessage, WatchConfig
-from ..base import CaptchaError, DouyinTransportError, LoginWallError
+from ..base import (
+    BrowserUnavailableError,
+    CaptchaError,
+    DouyinTransportError,
+    LoginWallError,
+)
 from .dm_client import DouyinDmClient, chunk_dm_text
 from .imapi_proto import sniff_image_ext
 from .shared_browser import SharedBrowserManager
@@ -605,6 +610,7 @@ class DouyinPlatformAdapter(Platform):
         self._consecutive_poll_errors: int = 0
         self._last_warn_error_key: str = ""
         self._same_error_streak: int = 0
+        self._browser_cooldown_s: float = 0.0
 
         self._client_handle = DouyinClientHandle(self)
 
@@ -841,7 +847,8 @@ class DouyinPlatformAdapter(Platform):
             self._cold_start_login_probed = False
 
         if (
-            self._poll_state in ("waiting_runtime", "waiting_login", "no_watched_conversations")
+            self._poll_state
+            in ("waiting_runtime", "waiting_login", "no_watched_conversations", "browser_cooldown")
             or str(self._poll_state or "").startswith("waiting_")
         ):
             self._poll_state = "polling"
@@ -905,6 +912,7 @@ class DouyinPlatformAdapter(Platform):
 
         self._poll_state = "active" if self._is_active_chat() else "idle"
         self._last_error_text = ""
+        self._browser_cooldown_s = 0.0
         return committed
 
     def _is_active_chat(self) -> bool:
@@ -918,12 +926,14 @@ class DouyinPlatformAdapter(Platform):
         self._consecutive_poll_errors = 0
         self._last_warn_error_key = ""
         self._same_error_streak = 0
+        self._browser_cooldown_s = 0.0
 
-    def _record_poll_error(self, exc: BaseException) -> None:
+    def _record_poll_error(self, exc: BaseException, *, increment_errors: bool = True) -> None:
         raw_text = str(exc)
         err_text = raw_text.strip() or type(exc).__name__
         self._last_error_text = raw_text
-        self._consecutive_poll_errors += 1
+        if increment_errors:
+            self._consecutive_poll_errors += 1
 
         error_key = self._normalize_poll_error_key(err_text)
         if error_key == self._last_warn_error_key:
@@ -971,6 +981,8 @@ class DouyinPlatformAdapter(Platform):
             return min(8.0, self._idle_poll_interval())
         if self._poll_state == "captcha_paused":
             return max(30.0, self._idle_poll_interval())
+        if self._poll_state == "browser_cooldown":
+            return max(15.0, float(self._browser_cooldown_s) + 2.0, self._idle_poll_interval())
         if self._consecutive_poll_errors > 0:
             base = self._idle_poll_interval()
             return min(180.0, base * (2 ** min(self._consecutive_poll_errors - 1, 3)))
@@ -991,17 +1003,41 @@ class DouyinPlatformAdapter(Platform):
                     self._reset_poll_error_state()
                 except CaptchaError as exc:
                     self._poll_state = "captcha_paused"
+                    self._browser_cooldown_s = 0.0
                     self._last_error_text = str(exc)
                     if self._shared_browser is not None:
                         self._shared_browser.mark_captcha(str(exc))
                     logger.warning("Douyin DM paused due to CaptchaError: %s", exc)
                 except LoginWallError as exc:
                     self._poll_state = "waiting_login"
+                    self._browser_cooldown_s = 0.0
                     self._last_error_text = str(exc)
                     logger.warning("Douyin DM session requires login: %s", exc)
                 except asyncio.CancelledError:
                     raise
+                except BrowserUnavailableError as exc:
+                    rem = 0.0
+                    rem_fn = getattr(
+                        self._shared_browser, "disconnect_cooldown_remaining_s", None
+                    )
+                    if callable(rem_fn):
+                        try:
+                            rem = max(0.0, float(rem_fn() or 0.0))
+                        except Exception:
+                            rem = 0.0
+                    if rem > 0.0:
+                        self._poll_state = "browser_cooldown"
+                        self._browser_cooldown_s = rem
+                        self._record_poll_error(exc, increment_errors=False)
+                    else:
+                        if self._poll_state == "browser_cooldown":
+                            self._poll_state = "polling"
+                        self._browser_cooldown_s = 0.0
+                        self._record_poll_error(exc)
                 except (DouyinTransportError, Exception) as exc:
+                    if self._poll_state == "browser_cooldown":
+                        self._poll_state = "polling"
+                    self._browser_cooldown_s = 0.0
                     self._record_poll_error(exc)
 
                 delay = self._next_poll_delay()
@@ -1129,4 +1165,5 @@ class DouyinPlatformAdapter(Platform):
             "mapped_peers_count": len(self._peer_to_friend),
             "last_error": self._last_error_text,
             "consecutive_poll_errors": self._consecutive_poll_errors,
+            "browser_cooldown_s": round(self._browser_cooldown_s, 1),
         }

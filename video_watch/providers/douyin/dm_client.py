@@ -234,6 +234,8 @@ class DouyinDmClient:
         self._peer_nick_cache: dict[str, str] = {}
         self._last_bubble_sent_at: float = 0.0
         self._conv_list_wait_s: float = 5.0
+        self._seen_context_generation: int = -1
+        self._post_rebuild_ready_wait_s: float = 5.0
 
     def _get_http_client(self) -> httpx.AsyncClient:
         if self._http_client is None:
@@ -259,14 +261,20 @@ class DouyinDmClient:
         self.self_avatar = ""
         self.conv_cache.clear()
         self._peer_nick_cache.clear()
+        self._seen_context_generation = -1
 
     @property
     def is_ready(self) -> bool:
-        return (
-            not self.shared_browser.is_closed()
-            and self.shared_browser.is_logged_in
-            and not self.shared_browser.captcha_tripped
-        )
+        if (
+            self.shared_browser.is_closed()
+            or not self.shared_browser.is_logged_in
+            or self.shared_browser.captcha_tripped
+        ):
+            return False
+        cur_gen = int(getattr(self.shared_browser, "context_generation", 0) or 0)
+        if cur_gen > 0 and cur_gen != self._seen_context_generation:
+            return False
+        return True
 
     # ------------------------------------------------------------------
     # Chat Readiness, Friend Discovery & Conversation Resolution
@@ -299,6 +307,68 @@ class DouyinDmClient:
                 return self.self_uid, self.self_nickname
             await asyncio.sleep(max(0.02, float(poll_interval_s)))
 
+    async def _detect_chat_login_wall_locked(self, page: Any) -> bool:
+        """Return True if `/chat` redirected to a login wall, dropped sessionid, or shows a login modal."""
+        page_url = str(getattr(page, "url", "") or "").strip().lower()
+        if any(tok in page_url for tok in ("sso.douyin.com", "passport.douyin.com", "/login")):
+            return True
+        if not await self.shared_browser._check_login_cookies_locked():
+            return True
+        evaluate_fn = getattr(page, "evaluate", None)
+        if not callable(evaluate_fn):
+            return False
+        try:
+            hit = await evaluate_fn(
+                """(args) => {
+                    try {
+                        const href = String((window.location && window.location.href) || '').toLowerCase();
+                        if (
+                            href.includes('sso.douyin.com')
+                            || href.includes('passport.douyin.com')
+                            || href.includes('/login')
+                        ) {
+                            return true;
+                        }
+                        for (const sel of args.itemSels) {
+                            if (document.querySelectorAll(sel).length > 0) {
+                                return false;
+                            }
+                        }
+                        const loginSels = [
+                            '[id*="login-full-panel"]',
+                            '[class*="login-modal"]',
+                            '[class*="LoginModal"]',
+                            '[class*="web-login"]',
+                            '[data-e2e="login-button"]',
+                            '[data-e2e="dy-account-close"]',
+                        ];
+                        for (const sel of loginSels) {
+                            const el = document.querySelector(sel);
+                            if (el) {
+                                const st = window.getComputedStyle ? window.getComputedStyle(el) : null;
+                                if (!st || (st.display !== 'none' && st.visibility !== 'hidden')) {
+                                    return true;
+                                }
+                            }
+                        }
+                        const bodyText = String((document.body && document.body.innerText) || '');
+                        if (
+                            bodyText.includes('扫码登录')
+                            || bodyText.includes('登录后即可')
+                            || bodyText.includes('请先登录')
+                            || bodyText.includes('验证码登录')
+                        ) {
+                            return true;
+                        }
+                    } catch (_e) {}
+                    return false;
+                }""",
+                {"itemSels": list(SEL_CONV_ITEMS)},
+            )
+        except Exception:
+            return False
+        return hit is True
+
     async def ensure_chat_ready(
         self,
         *,
@@ -313,6 +383,63 @@ class DouyinDmClient:
                     "Douyin DM session is not logged in (missing non-empty sessionid cookie)."
                 )
             self.shared_browser.set_dm_pinned(True)
+
+            cur_gen = int(getattr(self.shared_browser, "context_generation", 0) or 0)
+            if cur_gen > 0 and cur_gen != self._seen_context_generation:
+                self.conv_cache.clear()
+                self._peer_nick_cache.clear()
+                self.self_uid = ""
+                self.self_nickname = ""
+                last_inject = float(
+                    getattr(self.shared_browser, "last_cookie_inject_at", 0.0) or 0.0
+                )
+                if last_inject > 0.0:
+                    wait_budget = max(0.0, float(self._post_rebuild_ready_wait_s))
+                    poll_step = max(0.02, float(self_uid_poll_s))
+                    deadline = time.monotonic() + wait_budget
+                    while True:
+                        await self._check_page_captcha_locked(page)
+                        if await self._detect_chat_login_wall_locked(page):
+                            raise LoginWallError(
+                                "Douyin /chat redirected to login wall after browser rebuild"
+                            )
+                        uid, nick = await self.shared_browser._read_self_user_info(page)
+                        if uid:
+                            self.self_uid = uid
+                        if nick:
+                            self.self_nickname = nick
+                        if getattr(self.shared_browser, "self_avatar", ""):
+                            self.self_avatar = self.shared_browser.self_avatar
+                        conv_entries: list[dict[str, Any]] = []
+                        if not self.self_uid:
+                            try:
+                                conv_entries = await self._read_conversation_titles_locked(page)
+                            except Exception:
+                                conv_entries = []
+                        if self.self_uid or conv_entries or time.monotonic() >= deadline:
+                            break
+                        await asyncio.sleep(
+                            min(poll_step, max(0.01, deadline - time.monotonic()))
+                        )
+                else:
+                    if await self._detect_chat_login_wall_locked(page):
+                        raise LoginWallError(
+                            "Douyin /chat redirected to login wall after browser rebuild"
+                        )
+                    await self._hydrate_self_user_info_locked(
+                        page,
+                        wait_s=self_uid_wait_s,
+                        poll_interval_s=self_uid_poll_s,
+                    )
+
+                self._seen_context_generation = cur_gen
+                logger.info(
+                    "Douyin DM /chat session stabilized after browser rebuild (gen=%d, uid=%s).",
+                    cur_gen,
+                    self.self_uid or "pending",
+                )
+                return self.self_uid, self.self_nickname
+
             return await self._hydrate_self_user_info_locked(
                 page,
                 wait_s=0.0 if self.self_uid else self_uid_wait_s,

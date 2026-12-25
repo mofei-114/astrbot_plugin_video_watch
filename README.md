@@ -9,7 +9,7 @@
   <p>
     <a href="https://github.com/AstrBotDevs/AstrBot"><img src="https://img.shields.io/badge/AstrBot-%3E%3D4.27.2-blue" alt="AstrBot"></a>
     <a href="https://www.python.org/"><img src="https://img.shields.io/badge/Python-3.10%2B-3776AB" alt="Python"></a>
-    <a href="./metadata.yaml"><img src="https://img.shields.io/badge/Version-1.5.5-f472b6" alt="Version"></a>
+    <a href="./metadata.yaml"><img src="https://img.shields.io/badge/Version-1.5.6-f472b6" alt="Version"></a>
     <a href="https://github.com/menglimi/astrbot_plugin_private_companion"><img src="https://img.shields.io/badge/Tailored%20for-private__companion-4a7c50" alt="Tailored for private_companion"></a>
     <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-green.svg" alt="License: MIT"></a>
   </p>
@@ -33,6 +33,11 @@
    - 内置「我会陪你刷视频」可视化面板直接对齐 `private_companion` 的 **6 套同款主题**：日间 **庭院 / 晨雾 / 暮色 / 高对比** 与夜间 **夜读 / 深林**（支持顶栏一键切换、跟随系统，并在 AstrBot 沙箱内通过服务端持久化保存），保持一致的温暖排版与零技术术语的引导式大白话配置体验。
 4. **未安装 `private_companion` 亦可优雅独立运行**
    - 如果你尚未安装 `private_companion`，插件的所有被动看片注入、8 个对话工具（含主动刷片、B 站评论区 `@` 主人、全文记忆检索与片段回看）、可视化控制台以及独立兜底主动分享模式均可完整流畅运行，零报错、零强制依赖。
+
+### `v1.5.6` 重点更新
+
+- **Token 用量 `model_key` 重复后缀修复与老库启动幂等自愈（PR `#65` / Closes `#64`）**：`split_model_identity` 识别并去重 `provider_name` 末尾已包含 `/model_name` 的渠道命名（避免出现 `magpie/glm-5.3-flash/glm-5.3-flash`）；SQLite `initialize()` 新增轻量幂等自愈迁移，自动修复老库 `token_usage_events` 与 `token_usage_daily_rollups` 历史脏行并按正确 `model_key` 原子累加合并，零丢数、零重复计次。
+- **显式点名 `video_comment_at_owner` 放行自评门槛、交互看片落库与评分诊断（Closes `#66`）**：主人在私聊显式指定 `video` 且未显式传 `min_score > 0` 时放行配置自评门槛（严守主人私聊鉴权、真实已看非 `metadata_only`、双日配额、去重、风控与可见性核验全部 9 道安全护栏，自动挑片与显式 `min_score > 0` 保持不变）；Pass-1 看片提示词始终要求输出 `1.0–10.0` `self_score`（零额外调用）；交互看片（`reactive`/`llm_tool`/`command_watch`）有分即 fail-open 写 `watch_taste(source_tag="reactive")`（零双写且不误拉黑 UP）；补齐 `_maybe_refine_taste` 与 `decision_client` 脱敏 `INFO`/`WARNING` 诊断日志。
 
 ### `v1.5.5` 重点更新
 

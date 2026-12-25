@@ -9,7 +9,7 @@
   <p>
     <a href="https://github.com/AstrBotDevs/AstrBot"><img src="https://img.shields.io/badge/AstrBot-%3E%3D4.27.2-blue" alt="AstrBot"></a>
     <a href="https://www.python.org/"><img src="https://img.shields.io/badge/Python-3.10%2B-3776AB" alt="Python"></a>
-    <a href="./metadata.yaml"><img src="https://img.shields.io/badge/Version-1.5.4-f472b6" alt="Version"></a>
+    <a href="./metadata.yaml"><img src="https://img.shields.io/badge/Version-1.5.5-f472b6" alt="Version"></a>
     <a href="https://github.com/menglimi/astrbot_plugin_private_companion"><img src="https://img.shields.io/badge/Tailored%20for-private__companion-4a7c50" alt="Tailored for private_companion"></a>
     <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-green.svg" alt="License: MIT"></a>
   </p>
@@ -33,6 +33,12 @@
    - 内置「我会陪你刷视频」可视化面板直接对齐 `private_companion` 的 **6 套同款主题**：日间 **庭院 / 晨雾 / 暮色 / 高对比** 与夜间 **夜读 / 深林**（支持顶栏一键切换、跟随系统，并在 AstrBot 沙箱内通过服务端持久化保存），保持一致的温暖排版与零技术术语的引导式大白话配置体验。
 4. **未安装 `private_companion` 亦可优雅独立运行**
    - 如果你尚未安装 `private_companion`，插件的所有被动看片注入、8 个对话工具（含主动刷片、B 站评论区 `@` 主人、全文记忆检索与片段回看）、可视化控制台以及独立兜底主动分享模式均可完整流畅运行，零报错、零强制依赖。
+
+### `v1.5.5` 重点更新
+
+- **吞评自动回滚已分享状态/配额与 QQ 通道拒绝 INFO 日志（PR `#63` / Closes `#59`）**：当 B 站主动评论 `@` 为唯一分享通道且后续核验确认为吞评/删除时，原子回滚 `videos.state`、`shared_at`、`share_count` 与发评当日配额（保留 `comment_verifications` Layer-1 去重不复发；同轮 QQ 已送达绝不误回滚；补齐 `ContextVar` 并发提交屏障、幂等锁 fail-closed 保护及 `/history` 与 `/history/search` 一致核验徽标）；QQ 通道策略跳过与通道失败以清晰脱敏 `INFO` 日志输出具体原因码。
+- **Gemini Decision 多模态协议、128 题分片与单次语义广告过滤（PR `#61`）**：升级官方 `DecisionInputContent` 多模态协议（最高 128 题分片并严格保留 SystemOne `<=16` 题基线与 `record_llm_call` 计量；Pillow 缩放卸载至工作线程），品味门禁多模态复用本地关键帧提升至最多 5 张（0 额外 ffmpeg）；新增 fail-open 单次语义广告过滤（含长视频纯音轨 STT 兜底路径、120k 截断对齐、「评测」豁免与短字幕保护）。
+- **控制台窄屏零溢出、全主题对比度与触控体验抛光（PR `#62`）**：全 6 套主题 WCAG AA 对比度微调与暗色首帧防闪烁（FOUC），移动端/粗指针升级 44px 触控热区、Toast 按页签防遮挡、头栏防折行跳动及极窄屏（`<355px`）主题按钮省略号防挤爆保护。
 
 ### `v1.5.4` 重点更新
 

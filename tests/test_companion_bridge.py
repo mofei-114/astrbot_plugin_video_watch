@@ -723,10 +723,10 @@ def test_conf_schema_metadata_i18n_and_zero_dead_keys() -> None:
     meta_text = meta_path.read_text(encoding="utf-8")
     assert "name: astrbot_plugin_video_watch" in meta_text
     assert "display_name: 我会陪你刷视频" in meta_text
-    assert "version: 1.5.4" in meta_text
+    assert "version: 1.5.5" in meta_text
     assert "category: media" in meta_text
     assert 'astrbot_version: ">=4.27.2"' in meta_text
-    assert 'PLUGIN_VERSION = "1.5.4"' in (PLUGIN_ROOT / "main.py").read_text(encoding="utf-8")
+    assert 'PLUGIN_VERSION = "1.5.5"' in (PLUGIN_ROOT / "main.py").read_text(encoding="utf-8")
 
     # Guarantee ZERO unreferenced leaf schema keys across non-test plugin Python code!
     source_blobs = [

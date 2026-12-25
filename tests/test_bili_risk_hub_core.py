@@ -758,7 +758,7 @@ async def test_web_api_status_breaker_reset_config_validation_and_43_routes_inva
         applied_updates = {"count": 0}
 
         class _FakePlugin:
-            PLUGIN_VERSION = "1.5.4"
+            PLUGIN_VERSION = "1.5.5"
             context = types.SimpleNamespace(platform_manager=None)
             config: dict[str, Any] = {}
             watch_config = WatchConfig()
@@ -973,7 +973,7 @@ async def test_manual_recheck_visibility_and_rpid_dedup_never_retrigger_emergenc
 
         # Defense-in-depth 2: Web API single + batch manual recheck passes notify_risk_hub=False
         class _MiniPlugin:
-            PLUGIN_VERSION = "1.5.4"
+            PLUGIN_VERSION = "1.5.5"
             context = types.SimpleNamespace(platform_manager=None)
             config: dict[str, Any] = {}
             watch_config = WatchConfig()

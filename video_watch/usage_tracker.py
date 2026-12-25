@@ -148,6 +148,8 @@ def split_model_identity(
             if trimmed_model:
                 return f"{prov}/{trimmed_model}", prov, trimmed_model
             return prov, prov, model
+        if low_prov.endswith("/" + low_model):
+            return prov, prov, model
         return f"{prov}/{model}", prov, model
     if model:
         if "/" in model:

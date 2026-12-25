@@ -19,6 +19,7 @@ from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
 import aiosqlite
+from astrbot.api import logger
 
 from .models import (
     VALID_PLATFORMS,
@@ -1239,6 +1240,154 @@ class WatchStore:
                 (imp, str(r["media_key"])),
             ):
                 pass
+
+        # Idempotent self-healing for legacy duplicated token_usage model_key rows (Issue #64)
+        await self._heal_token_usage_model_keys_locked(conn)
+
+    async def _heal_token_usage_model_keys_locked(
+        self, conn: aiosqlite.Connection
+    ) -> dict[str, int]:
+        """Idempotently normalize legacy duplicated `model_key` rows in usage tables (Issue #64).
+
+        Must be called while holding `self._lock` (invoked during `initialize()`).
+        - Updates `token_usage_events.model_key` in place when `split_model_identity(provider_name, model_name)[0]`
+          differs from the stored `model_key`.
+        - Atomically merges colliding `token_usage_daily_rollups` rows via `INSERT ... ON CONFLICT DO UPDATE`
+          and deletes the stale dirty key row without losing tokens or double-counting calls.
+        """
+        healed_events = 0
+        healed_rollups = 0
+
+        # 1. Heal hot detail rows in `token_usage_events` (O(distinct models))
+        async with conn.execute(
+            """
+            SELECT DISTINCT model_key, provider_name, model_name
+            FROM token_usage_events
+            WHERE provider_name != '' OR model_name != ''
+            """
+        ) as cur_ev:
+            ev_combos = await cur_ev.fetchall()
+
+        for row in ev_combos:
+            old_mk = str(row["model_key"] or "")
+            prov = str(row["provider_name"] or "")
+            mod = str(row["model_name"] or "")
+            norm_key = split_model_identity(prov, mod)[0][:160]
+            if norm_key and old_mk != norm_key:
+                async with conn.execute(
+                    """
+                    UPDATE token_usage_events
+                    SET model_key = ?
+                    WHERE model_key = ? AND provider_name = ? AND model_name = ?
+                    """,
+                    (norm_key, old_mk, prov, mod),
+                ) as cur_upd:
+                    healed_events += max(0, int(cur_upd.rowcount or 0))
+
+        # 2. Heal & merge daily rollup rows in `token_usage_daily_rollups` (PK includes `model_key`)
+        async with conn.execute(
+            """
+            SELECT
+                day_local, scene, call_kind, model_key, provider_name, model_name,
+                input_tokens, cached_input_tokens, cache_write_tokens,
+                output_tokens, reasoning_tokens, total_tokens,
+                cache_input_tokens, cache_reported_calls,
+                total_calls, ok_calls, error_calls,
+                reported_calls, unconfirmed_calls, non_token_calls,
+                latency_ms_sum, updated_at
+            FROM token_usage_daily_rollups
+            WHERE provider_name != '' OR model_name != ''
+            """
+        ) as cur_ru:
+            ru_rows = await cur_ru.fetchall()
+
+        for row in ru_rows:
+            old_mk = str(row["model_key"] or "")
+            prov = str(row["provider_name"] or "")
+            mod = str(row["model_name"] or "")
+            norm_key = split_model_identity(prov, mod)[0][:160]
+            if not norm_key or old_mk == norm_key:
+                continue
+            async with conn.execute(
+                """
+                INSERT INTO token_usage_daily_rollups (
+                    day_local, scene, call_kind, model_key, provider_name, model_name,
+                    input_tokens, cached_input_tokens, cache_write_tokens,
+                    output_tokens, reasoning_tokens, total_tokens,
+                    cache_input_tokens, cache_reported_calls,
+                    total_calls, ok_calls, error_calls,
+                    reported_calls, unconfirmed_calls, non_token_calls,
+                    latency_ms_sum, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(day_local, scene, call_kind, model_key, provider_name, model_name) DO UPDATE SET
+                    input_tokens = input_tokens + excluded.input_tokens,
+                    cached_input_tokens = cached_input_tokens + excluded.cached_input_tokens,
+                    cache_write_tokens = cache_write_tokens + excluded.cache_write_tokens,
+                    output_tokens = output_tokens + excluded.output_tokens,
+                    reasoning_tokens = reasoning_tokens + excluded.reasoning_tokens,
+                    total_tokens = total_tokens + excluded.total_tokens,
+                    cache_input_tokens = cache_input_tokens + excluded.cache_input_tokens,
+                    cache_reported_calls = cache_reported_calls + excluded.cache_reported_calls,
+                    total_calls = total_calls + excluded.total_calls,
+                    ok_calls = ok_calls + excluded.ok_calls,
+                    error_calls = error_calls + excluded.error_calls,
+                    reported_calls = reported_calls + excluded.reported_calls,
+                    unconfirmed_calls = unconfirmed_calls + excluded.unconfirmed_calls,
+                    non_token_calls = non_token_calls + excluded.non_token_calls,
+                    latency_ms_sum = latency_ms_sum + excluded.latency_ms_sum,
+                    updated_at = MAX(updated_at, excluded.updated_at)
+                """,
+                (
+                    str(row["day_local"]),
+                    str(row["scene"]),
+                    str(row["call_kind"]),
+                    norm_key,
+                    prov,
+                    mod,
+                    int(row["input_tokens"] or 0),
+                    int(row["cached_input_tokens"] or 0),
+                    int(row["cache_write_tokens"] or 0),
+                    int(row["output_tokens"] or 0),
+                    int(row["reasoning_tokens"] or 0),
+                    int(row["total_tokens"] or 0),
+                    int(row["cache_input_tokens"] or 0),
+                    int(row["cache_reported_calls"] or 0),
+                    int(row["total_calls"] or 0),
+                    int(row["ok_calls"] or 0),
+                    int(row["error_calls"] or 0),
+                    int(row["reported_calls"] or 0),
+                    int(row["unconfirmed_calls"] or 0),
+                    int(row["non_token_calls"] or 0),
+                    int(row["latency_ms_sum"] or 0),
+                    float(row["updated_at"] or 0.0),
+                ),
+            ):
+                pass
+            async with conn.execute(
+                """
+                DELETE FROM token_usage_daily_rollups
+                WHERE day_local = ? AND scene = ? AND call_kind = ?
+                  AND model_key = ? AND provider_name = ? AND model_name = ?
+                """,
+                (
+                    str(row["day_local"]),
+                    str(row["scene"]),
+                    str(row["call_kind"]),
+                    old_mk,
+                    prov,
+                    mod,
+                ),
+            ):
+                pass
+            healed_rollups += 1
+
+        if healed_events or healed_rollups:
+            logger.info(
+                "Healed legacy duplicated token_usage model_key rows (events=%d, rollups=%d)",
+                healed_events,
+                healed_rollups,
+            )
+        return {"events": healed_events, "rollups": healed_rollups}
 
     async def _init_fts5(self, conn: aiosqlite.Connection) -> None:
         """Fail-open FTS5 virtual table, delete trigger, and backfill for existing watched/shared rows."""

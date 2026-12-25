@@ -3682,9 +3682,14 @@ class ProactiveBrowseOrchestrator:
                 )
 
         # ---- Candidate selection (strictly from already-watched Bilibili videos) ----
-        eff_min_score = (
+        explicit_min_score: float | None = (
             float(min_score)
             if (min_score is not None and float(min_score) > 0)
+            else None
+        )
+        eff_min_score = (
+            explicit_min_score
+            if explicit_min_score is not None
             else float(pcfg.bili_comment_at_min_score)
         )
         eff_days = max(1, min(30, int(recent_days or 1)))
@@ -3778,12 +3783,21 @@ class ProactiveBrowseOrchestrator:
                     candidates_checked=1,
                     remaining_daily_quota=eff_remaining,
                 )
-            if sc is None or sc < eff_min_score:
-                sc_label = f"{sc:.1f}" if sc is not None else "无评分"
+            if explicit_min_score is not None and (sc is None or sc < explicit_min_score):
+                if sc is None:
+                    score_reason = (
+                        f"该视频暂无自评分，不满足显式指定的最低评分门槛 {explicit_min_score:.1f}"
+                        "（若确认按主人要求评论该视频，可不传 min_score 或传 min_score=0）"
+                    )
+                else:
+                    score_reason = (
+                        f"该视频自评（{sc:.1f}）低于显式指定的最低评分门槛 {explicit_min_score:.1f}"
+                        "（若确认按主人要求评论该视频，可不传 min_score 或传 min_score=0）"
+                    )
                 return _result(
                     ok=False,
                     status="score_below_threshold",
-                    reason=f"该视频自评（{sc_label}）低于评论区 @ 分享门槛 {eff_min_score:.1f}",
+                    reason=score_reason,
                     bvid=base_bvid,
                     media_key=mkey,
                     title=title,

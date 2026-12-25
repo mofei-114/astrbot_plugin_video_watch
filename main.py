@@ -2774,11 +2774,11 @@ class VideoWatchPlugin(Star):
         """从最近看过且喜欢的未分享 B 站视频中挑一条（或主人指定的已看 B 站视频），直接去 B 站评论区发表你的真实看法并真 @ 主人。仅限绑定主人的私聊对话中调用。
 
         Args:
-            video(string): 可选，指定某条已看 B 站视频的 BV 号、链接、media_key 或标题关键词；留空则自动从最近看过且未分享的高分 B 站视频中挑选
+            video(string): 可选，指定某条已看 B 站视频的 BV 号、链接、media_key 或标题关键词。显式指定时属于主人点名发评，默认不受配置自评分门槛限制（除非显式传入 min_score > 0），但仍严格校验真实已看、配额、去重与风控状态；留空则自动从最近看过且未分享的高分 B 站视频中挑选
             recent_days(number): 自动挑片时的时间范围天数（1 到 30，默认 1 表示本地今天）
-            min_score(number): 最低喜好评分门槛（0 表示沿用插件配置门槛）
-            comment(string): 可选，直接指定要发在 B 站评论区的真实短评正文；留空则根据真实看片摘要自然生成
-            dry_run(boolean): 为 true 时仅试算挑片与拟发评论内容，不真正调用 B 站发评接口
+            min_score(number): 最低喜好评分门槛（0 表示：自动挑片沿用插件配置门槛；显式指定 video 时默认不卡自评门槛，显式传正数则按该门槛严格校验）
+            comment(string): 可选，直接指定要发在 B 站评论区的真实短评正文；留空则根据真实看片摘要自然生成（若想先预检资格避免白写短评，可先传 dry_run=true 且留空 comment）
+            dry_run(boolean): 为 true 时仅试算挑片与拟发评论内容（也可用于前置校验资格），不真正调用 B 站发评接口
         """
         try:
             await self._ensure_initialized()

@@ -1403,21 +1403,33 @@ class AstrBotDecisionClient:
             info,
         )
 
-    def is_available_for(self, scene: str, *, require_fast: bool = False) -> bool:
-        """Fast check whether `scene` can currently execute via a ready decision provider."""
+    def diagnose_availability(self, scene: str, *, require_fast: bool = False) -> str:
+        """Read-only availability reason code for `scene`.
+
+        Returns `"ok"` when ready, or one of `"scene_disabled"`, `"breaker_open"`,
+        `"runtime_unsupported"`, `"no_provider"`, `"not_fast_provider"`.
+        """
         if not self.is_scene_enabled(scene):
-            return False
+            return "scene_disabled"
         if self.breaker_state_for(scene) == "open":
-            return False
-        rtypes = self._injected_types if self._injected_types is not None else load_decision_runtime_types()
+            return "breaker_open"
+        rtypes = (
+            self._injected_types
+            if self._injected_types is not None
+            else load_decision_runtime_types()
+        )
         if rtypes is None:
-            return False
+            return "runtime_unsupported"
         eff_id, prov, _info = self.resolve_provider()
         if not eff_id or prov is None:
-            return False
+            return "no_provider"
         if require_fast and not is_fast_decision_provider(prov):
-            return False
-        return True
+            return "not_fast_provider"
+        return "ok"
+
+    def is_available_for(self, scene: str, *, require_fast: bool = False) -> bool:
+        """Fast check whether `scene` can currently execute via a ready decision provider."""
+        return self.diagnose_availability(scene, require_fast=require_fast) == "ok"
 
     def status(self) -> dict[str, Any]:
         info = self.inspect_catalog()
@@ -1682,7 +1694,7 @@ class AstrBotDecisionClient:
             if chunk_timeout <= 0.05:
                 breaker.record_failure()
                 await _record_decision(status="error", error_type="TimeoutError")
-                logger.debug(
+                logger.warning(
                     "Decision batch timed out before chunk %d/%d (scene=%s, provider=%s, breaker=%s)",
                     chunk_idx + 1,
                     len(chunks),
@@ -1719,15 +1731,16 @@ class AstrBotDecisionClient:
                         continue
                 breaker.record_failure()
                 await _record_decision(status="error", error_type=type(exc).__name__)
-                logger.debug(
-                    "Decision batch failed (scene=%s, provider=%s, chunk=%d/%d, breaker=%s): %s: %s",
+                safe_err = " ".join(str(exc or "").split())[:160]
+                logger.warning(
+                    "Decision batch failed (scene=%s, provider=%s, chunk=%d/%d, breaker=%s): %s%s",
                     scene,
                     eff_id,
                     chunk_idx + 1,
                     len(chunks),
                     breaker.state,
                     type(exc).__name__,
-                    exc,
+                    (f": {safe_err}" if safe_err else ""),
                 )
                 return None
 

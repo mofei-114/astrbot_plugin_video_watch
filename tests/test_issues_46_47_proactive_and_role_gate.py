@@ -1226,8 +1226,8 @@ async def test_comment_at_owner_explicit_video_multipage_and_guards() -> None:
     store.add_watched(d_empty_lists)
     assert (await orch.comment_at_owner_from_chat(video="BV1emptyLst01"))["status"] == "metadata_only_not_supported"
 
-    # Score below threshold rejected
-    r_low = await orch.comment_at_owner_from_chat(video="BV1tooLow0001")
+    # Explicit min_score > 0 still rejects score below threshold on named video
+    r_low = await orch.comment_at_owner_from_chat(video="BV1tooLow0001", min_score=8.0)
     assert r_low["ok"] is False
     assert r_low["status"] == "score_below_threshold"
 

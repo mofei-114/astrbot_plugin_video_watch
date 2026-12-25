@@ -1940,6 +1940,12 @@ class VideoWatchService:
                 persisted = True
 
         if persisted:
+            await self._maybe_record_reactive_watch_taste(
+                mkey,
+                digest,
+                media=media,
+                source_channel=source_channel,
+            )
             await self._maybe_store_digest_embedding(
                 mkey,
                 digest,
@@ -1957,6 +1963,60 @@ class VideoWatchService:
             thumb_paths=thumbs,
             from_cache=False,
         )
+
+    async def _maybe_record_reactive_watch_taste(
+        self,
+        media_key: str,
+        digest: VideoDigest,
+        *,
+        media: VideoMedia,
+        source_channel: str,
+    ) -> None:
+        """Persist watch taste for scored interactive/reactive watches (fail-open, zero double-write)."""
+        norm_source = str(source_channel or "").strip().lower()
+        if norm_source not in ("reactive", "llm_tool", "command_watch"):
+            return
+        if getattr(digest, "is_pure_ad", False) or not getattr(digest, "cacheable", True):
+            return
+        self_score = getattr(digest, "self_score", None)
+        persona_affinity = str(getattr(digest, "persona_affinity", "") or "").strip().lower()
+        if self_score is None and not persona_affinity:
+            return
+        fn = getattr(self.store, "record_watch_taste", None)
+        if not callable(fn):
+            return
+
+        taste_reason = str(getattr(digest, "taste_reason", "") or "").strip()[:120]
+        base_kwargs: dict[str, Any] = {
+            "platform": digest.platform or media.platform,
+            "tname": getattr(digest, "tname", "") or getattr(media, "tname", "") or "",
+            "up_mid": getattr(digest, "up_mid", "") or getattr(media.author, "uid", "") or "",
+            "up_name": digest.author_name or getattr(media.author, "nickname", "") or "",
+            "title": digest.title_or_desc or getattr(media, "display_title", "") or "",
+            "self_score": self_score,
+            "source_tag": "reactive",
+        }
+        try:
+            try:
+                await fn(
+                    media_key,
+                    **base_kwargs,
+                    taste_reason=taste_reason,
+                    persona_affinity=persona_affinity,
+                )
+            except TypeError:
+                try:
+                    await fn(
+                        media_key,
+                        **base_kwargs,
+                        taste_reason=taste_reason,
+                    )
+                except TypeError:
+                    await fn(media_key, **base_kwargs)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.debug("reactive record_watch_taste skipped for %s: %s", media_key, exc)
 
     async def refresh_digest(
         self,

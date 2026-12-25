@@ -431,7 +431,7 @@ _SYSTEM_PROMPT = (
     "- timeline (list[object]): 按时间排列的关键节点数组，每项为 {\"at\": 整数秒, \"text\": \"具体事件/原话/数字/反转\"}（最多8条，禁止空话）。\n"
     "- audio_status (string): \"speech\" | \"music_only\" | \"silent\" | \"inaudible\"。\n"
     "- persona_affinity (string, 可选): \"love\" | \"like\" | \"neutral\" | \"dislike\"。当提示词给出【当前生效角色人格偏好参考】时，按该角色的性格、兴趣与雷点判断契合度（即使制作精良，不合该角色胃口也应填 \"neutral\" 或 \"dislike\"）；未给出角色偏好时可按普遍观感填写或留空。\n"
-    "- self_score (number, 可选): 1.0 到 10.0 的评分；给出角色偏好时代表“该角色本人有多喜欢/想看这条视频”（而非泛泛的制作工业分），且需与 persona_affinity 方向一致。\n"
+    "- self_score (number): 1.0 到 10.0 的评分，请始终给出数值；给出角色偏好时代表“该角色本人有多喜欢/想看这条视频”（而非泛泛的制作工业分）且需与 persona_affinity 方向一致，未给出角色偏好时按内容质量与趣味性给出客观评分。\n"
     "- taste_reason (string, 可选, ≤120字): 用一句具体的话解释给出该喜好判断与 self_score 的原因——给出角色偏好时贴合该角色视角说清吸引点或劝退点，未给出时客观说明亮点或不足（勿写空话）。\n"
     "- visual_highlights (list[string]): 每条以 [画面] 或 [帧N] 开头记录具体可见画面、字幕或细节。\n"
     "- spoken_points (list[string]): 口播/旁白/对话核心要点；若既无声音又无字幕/转写则留空数组 []。\n"
@@ -2167,12 +2167,18 @@ async def calibrate_digest_with_decision_client(
     persona_taste_profile: str = "",
     keyframe_paths: Sequence[str | Path] | None = None,
     timeout_s: float = 12.0,
+    diag_out: dict[str, Any] | None = None,
 ) -> VideoDigest | None:
     """Single batched `taste_and_gate` decision call calibrating score, affinity, soft-ad & memory gate.
 
     Returns an updated `VideoDigest` when calibration succeeds, or `None` to fall back cleanly.
     """
+    def _set_diag(reason: str) -> None:
+        if isinstance(diag_out, dict):
+            diag_out["reason"] = reason
+
     if decision_client is None or not callable(getattr(decision_client, "ask_batch", None)):
+        _set_diag("no_client")
         return None
     if (
         digest.is_pure_ad
@@ -2180,10 +2186,22 @@ async def calibrate_digest_with_decision_client(
         or digest.confidence == "metadata_only"
         or digest.mode_used == "pure_ad_skipped"
     ):
+        _set_diag("digest_ineligible")
         return None
-    avail_fn = getattr(decision_client, "is_available_for", None)
-    if callable(avail_fn) and not avail_fn("taste_and_gate"):
-        return None
+    diag_fn = getattr(decision_client, "diagnose_availability", None)
+    if callable(diag_fn):
+        try:
+            avail_reason = str(diag_fn("taste_and_gate") or "").strip()
+        except Exception:
+            avail_reason = "unavailable"
+        if avail_reason != "ok":
+            _set_diag(avail_reason or "unavailable")
+            return None
+    else:
+        avail_fn = getattr(decision_client, "is_available_for", None)
+        if callable(avail_fn) and not avail_fn("taste_and_gate"):
+            _set_diag("unavailable")
+            return None
 
     clean_persona = _sanitize_persona_taste_profile(persona_taste_profile)
     state: dict[str, Any] = {
@@ -2288,6 +2306,7 @@ async def calibrate_digest_with_decision_client(
 
     batch_res = await decision_client.ask_batch(**ask_kwargs)
     if batch_res is None:
+        _set_diag("ask_batch_returned_none")
         return None
 
     ad_prob = batch_res.bool_prob("is_commercial_ad")
@@ -2300,7 +2319,10 @@ async def calibrate_digest_with_decision_client(
     worth_mem = (mem_prob >= _TASTE_DECISION_MEMORY_THRESHOLD) if mem_prob is not None else None
 
     if not new_affinity and new_score is None and not is_ad and share_qq is None and worth_mem is None:
+        _set_diag("empty_answers")
         return None
+
+    _set_diag("ok" if new_score is not None else "calibrated_score_missing")
 
     eff_affinity = new_affinity or digest.persona_affinity
     eff_score = new_score if new_score is not None else digest.self_score
@@ -4234,43 +4256,99 @@ class VideoUnderstandingEngine:
         umo: str = "",
         keyframe_paths: Sequence[str | Path] | None = None,
     ) -> VideoDigest:
-        dc = getattr(self, "decision_client", None)
-        if dc is not None:
-            calibrated = await calibrate_digest_with_decision_client(
-                digest,
-                decision_client=dc,
-                persona_taste_profile=persona_taste_profile,
-                keyframe_paths=keyframe_paths,
-                timeout_s=min(12.0, float(self.config.llm_timeout_s)),
-            )
-            if calibrated is not None:
-                return calibrated
-
+        pass1_score = digest.self_score
         eff_pid = str(
             taste_provider_id or getattr(self.config, "taste_provider_id", "") or ""
         ).strip()
-        if not eff_pid or not persona_taste_profile:
-            return digest
-        if (
-            eff_pid != "__chat__"
-            and _has_hitchhiked_taste(digest)
-            and _is_same_provider_id(digest.provider_id, eff_pid)
-        ):
-            logger.debug(
-                "Skipping redundant second-pass taste refinement for %s: same provider %s already returned hitchhiked taste.",
-                digest.media_key,
-                eff_pid,
+        has_persona = bool(_sanitize_persona_taste_profile(persona_taste_profile))
+        decision_reason = "no_client"
+
+        dc = getattr(self, "decision_client", None)
+        if dc is not None:
+            diag: dict[str, Any] = {}
+            cal_kwargs: dict[str, Any] = {
+                "decision_client": dc,
+                "persona_taste_profile": persona_taste_profile,
+                "keyframe_paths": keyframe_paths,
+                "timeout_s": min(12.0, float(self.config.llm_timeout_s)),
+            }
+            try:
+                cal_params = inspect.signature(calibrate_digest_with_decision_client).parameters
+                if "diag_out" in cal_params or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in cal_params.values()
+                ):
+                    cal_kwargs["diag_out"] = diag
+            except (TypeError, ValueError):
+                pass
+            calibrated = await calibrate_digest_with_decision_client(digest, **cal_kwargs)
+            decision_reason = str(
+                diag.get("reason") or ("ok" if calibrated is not None else "unavailable")
             )
-            return digest
-        return await refine_digest_taste_with_llm(
-            digest,
-            persona_taste_profile=persona_taste_profile,
-            provider_id=eff_pid,
-            context=self.context,
-            timeout_s=min(25.0, float(self.config.llm_timeout_s)),
-            umo=umo,
-            thinking_mode=self.config.thinking_mode,
+            if calibrated is not None:
+                if calibrated.self_score is None or decision_reason == "calibrated_score_missing":
+                    logger.info(
+                        "Taste calibration finished without self_score for %s "
+                        "(mode=%s, pass1_score=%s, final_score=%s, decision_reason=%s, "
+                        "taste_provider_configured=%s, has_persona=%s)",
+                        digest.media_key,
+                        digest.mode_used,
+                        pass1_score,
+                        calibrated.self_score,
+                        decision_reason,
+                        bool(eff_pid),
+                        has_persona,
+                    )
+                return calibrated
+
+        result = digest
+        if eff_pid and persona_taste_profile:
+            if (
+                eff_pid != "__chat__"
+                and _has_hitchhiked_taste(digest)
+                and _is_same_provider_id(digest.provider_id, eff_pid)
+            ):
+                logger.debug(
+                    "Skipping redundant second-pass taste refinement for %s: same provider %s already returned hitchhiked taste.",
+                    digest.media_key,
+                    eff_pid,
+                )
+            else:
+                result = await refine_digest_taste_with_llm(
+                    digest,
+                    persona_taste_profile=persona_taste_profile,
+                    provider_id=eff_pid,
+                    context=self.context,
+                    timeout_s=min(25.0, float(self.config.llm_timeout_s)),
+                    umo=umo,
+                    thinking_mode=self.config.thinking_mode,
+                )
+
+        eligible_for_score = (
+            not result.is_pure_ad
+            and result.cacheable
+            and result.confidence != "metadata_only"
+            and result.mode_used != "pure_ad_skipped"
         )
+        decision_unexpected = decision_reason not in (
+            "no_client",
+            "scene_disabled",
+            "digest_ineligible",
+            "ok",
+        )
+        if eligible_for_score and (result.self_score is None or decision_unexpected):
+            logger.info(
+                "Taste calibration status for %s "
+                "(mode=%s, pass1_score=%s, final_score=%s, decision_reason=%s, "
+                "taste_provider_configured=%s, has_persona=%s)",
+                result.media_key,
+                result.mode_used,
+                pass1_score,
+                result.self_score,
+                decision_reason,
+                bool(eff_pid),
+                has_persona,
+            )
+        return result
 
     async def _download_cover_image_safe(
         self,

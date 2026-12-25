@@ -25,7 +25,7 @@ _SENTENCE_SPLIT_RE = re.compile(r"(?<=[。！？!?；;])\s*")
 _CLAUSE_SPLIT_RE = re.compile(r"(?<=[，、；,;])\s*")
 
 # Video titles about ads/marketing/reviews bypass ad stripping so genuine review content is never misclassified.
-_EXEMPT_TOPIC_TITLE_KEYWORDS: tuple[str, ...] = ("广告", "营销", "推广", "测评")
+_EXEMPT_TOPIC_TITLE_KEYWORDS: tuple[str, ...] = ("广告", "营销", "推广", "测评", "评测")
 
 # Strong markers indicating explicit sponsored ad-reads / purchase CTAs on Bilibili.
 _STRONG_AD_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -464,6 +464,8 @@ _GD2_AD_FILTER_TIMEOUT_S = 10.0
 _GD2_UNMERGED_MAX_LINES = 48
 _GD2_MERGED_TARGET_CHARS = 160
 _GD2_MAX_TRANSCRIPT_CHARS = 120_000
+_GD2_PURE_AD_MIN_CHARS = 60
+_GD2_PURE_AD_MIN_SEGMENTS = 2
 
 
 def _build_transcript_segments(
@@ -563,12 +565,13 @@ async def filter_sponsored_segments_async(
     timeout_s: float = _GD2_AD_FILTER_TIMEOUT_S,
     unmerged_max_lines: int = _GD2_UNMERGED_MAX_LINES,
     merged_target_chars: int = _GD2_MERGED_TARGET_CHARS,
+    max_transcript_chars: int = _GD2_MAX_TRANSCRIPT_CHARS,
 ) -> AdFilterResult:
     """Semantic 1-pass batched GD2 ad-read classifier with seamless regex fallback.
 
     - Sends the full video transcript in one shared-prefix GD2 `noul` batch
       (`seg_0_is_ad..seg_k_is_ad`, transparently chunked at `<=128` by `decision_client`).
-    - Respects topic exemptions (`广告`/`营销`/`推广`/`测评`) and empty-transcript metadata checks
+    - Respects topic exemptions (`广告`/`营销`/`推广`/`测评`/`评测`) and empty-transcript metadata checks
       with zero decision calls.
     - Cleanly falls back to `filter_sponsored_segments` when no GD2 decision provider is active,
       the scene is disabled, or the batch fails / times out.
@@ -619,16 +622,31 @@ async def filter_sponsored_segments_async(
             max_span_chars=max_span_chars,
         )
 
-    transcript_text = "\n".join(
-        f"[seg_{idx}] {seg_text}" for idx, (_s, _e, seg_text) in enumerate(segments)
-    )
-    if len(transcript_text) > _GD2_MAX_TRANSCRIPT_CHARS:
-        transcript_text = transcript_text[:_GD2_MAX_TRANSCRIPT_CHARS]
+    eff_max_transcript_chars = max(128, int(max_transcript_chars or _GD2_MAX_TRANSCRIPT_CHARS))
+    transcript_parts: list[str] = []
+    prompt_segments: list[tuple[int, int, str]] = []
+    acc_chars = 0
+    for idx, seg in enumerate(segments):
+        part = f"[seg_{idx}] {seg[2]}"
+        add_len = len(part) + (1 if transcript_parts else 0)
+        if transcript_parts and (acc_chars + add_len > eff_max_transcript_chars):
+            break
+        if not transcript_parts and len(part) > eff_max_transcript_chars:
+            part = part[:eff_max_transcript_chars]
+            transcript_parts.append(part)
+            prompt_segments.append(seg)
+            acc_chars = len(part)
+            break
+        transcript_parts.append(part)
+        prompt_segments.append(seg)
+        acc_chars += add_len
+
+    transcript_text = "\n".join(transcript_parts)
 
     state: dict[str, Any] = {
         "title": str(title or "").strip()[:200],
         "desc": str(desc or "").strip()[:400],
-        "segment_count": len(segments),
+        "segment_count": len(prompt_segments),
         "transcript": transcript_text,
     }
     questions = {
@@ -637,7 +655,7 @@ async def filter_sponsored_segments_async(
             "恰饭插播广告、品牌推广/带货引导或引流促销段落；"
             "true=商业广告/赞助口播/带货推广，false=正常视频正文内容、客观测评科普或常规互动"
         )
-        for idx in range(len(segments))
+        for idx in range(len(prompt_segments))
     }
 
     ask_kwargs: dict[str, Any] = {
@@ -670,7 +688,7 @@ async def filter_sponsored_segments_async(
     eff_threshold = max(0.05, min(0.99, float(ad_prob_threshold)))
     flagged: list[bool] = [False] * n
     answered_segments = 0
-    for idx, (start, end, _seg_text) in enumerate(segments):
+    for idx, (start, end, _seg_text) in enumerate(prompt_segments):
         prob = batch_res.bool_prob(f"seg_{idx}_is_ad")
         if prob is None:
             continue
@@ -701,7 +719,11 @@ async def filter_sponsored_segments_async(
 
     is_pure_ad = False
     reason = ""
-    if removed_ratio >= pure_ad_ratio:
+    if (
+        removed_ratio >= pure_ad_ratio
+        and total_chars >= _GD2_PURE_AD_MIN_CHARS
+        and len(prompt_segments) >= _GD2_PURE_AD_MIN_SEGMENTS
+    ):
         is_pure_ad = True
         reason = f"gd2_ad_ratio_exceeded:{removed_ratio:.2f}>={pure_ad_ratio:.2f}"
     elif meta_pure_hits and removed_ratio >= 0.30:

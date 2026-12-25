@@ -371,11 +371,12 @@ class CommentVisibilityVerifier:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                logger.debug(
-                    "mark_comment_verification_rolled_back failed for rpid=%s: %s",
+                logger.warning(
+                    "mark_comment_verification_rolled_back failed for rpid=%s (fail-closed, skipping rollback): %s",
                     rec.rpid,
                     exc,
                 )
+                return False
 
         try:
             unmark_res = await unmark_fn(eff_media_key)

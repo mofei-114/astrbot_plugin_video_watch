@@ -1258,8 +1258,13 @@ def test_webui_label_history_state_pills_and_six_theme_wcag_aa_contrast() -> Non
     js = (DASHBOARD_DIR / "app.js").read_text(encoding="utf-8")
     css = (DASHBOARD_DIR / "styles.css").read_text(encoding="utf-8")
 
-    # 1. All 3 history rendering sites pass item.comment_verification_status
-    assert js.count("labelHistoryState(item.state, item.comment_verification_status)") == 3
+    # 1. All 3 history rendering sites pass item.comment_verification_status & sole_share
+    assert (
+        js.count(
+            "labelHistoryState(item.state, item.comment_verification_status, item.comment_verification_sole_share)"
+        )
+        == 3
+    )
     assert "评论核验中" in js
     assert "评论被吞 · 未送达" in js
 

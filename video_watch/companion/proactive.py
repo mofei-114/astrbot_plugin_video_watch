@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextvars
 from datetime import datetime, timezone
 import inspect
 import json
@@ -94,6 +95,10 @@ from .reactive import (
 from .role_gate import RoleBrowseDecision, RoleBrowseGate
 
 QqShareMode = Literal["off", "message_only", "video_only", "video_and_message"]
+# Per-coroutine commit barrier shared safely across concurrent proactive / manual / chat shares
+_SHARE_COMMIT_READY_EVENT: contextvars.ContextVar[asyncio.Event | None] = (
+    contextvars.ContextVar("_video_watch_share_commit_ready_event", default=None)
+)
 BilibiliQqShareMode = Literal[
     "smart_video_miniapp_link",
     "smart_miniapp_video_link",
@@ -1244,7 +1249,6 @@ class ProactiveBrowseOrchestrator:
         self._rcmd_fresh_idx: int = 0
         self._last_archive_day: str = ""
         self._last_expiring_watchlist_nudges: list[dict[str, Any]] = []
-        self._pending_share_commit_event: asyncio.Event | None = None
 
     def _current_usage_date(self) -> str:
         """Return today's local usage date key aligned with `self.store._date_fn`."""
@@ -2960,6 +2964,7 @@ class ProactiveBrowseOrchestrator:
         media_key: str = "",
         sole_comment_at_share: bool = False,
         share_date: str = "",
+        ready_event: asyncio.Event | None = None,
         _lock_held: bool = False,
     ) -> dict[str, Any]:
         """Core single-attempt Bilibili comment `@` posting with dedup & pending_reconcile protection."""
@@ -2976,6 +2981,7 @@ class ProactiveBrowseOrchestrator:
                     media_key=media_key,
                     sole_comment_at_share=sole_comment_at_share,
                     share_date=share_date,
+                    ready_event=ready_event,
                     _lock_held=True,
                 )
         pcfg = self.proactive_config
@@ -3425,6 +3431,9 @@ class ProactiveBrowseOrchestrator:
                         risk_hub=self.risk_hub,
                     )
                     self.comment_verifier = verifier
+                eff_ready_event = (
+                    ready_event if ready_event is not None else _SHARE_COMMIT_READY_EVENT.get()
+                )
                 self._schedule_verifier_compat(
                     verifier,
                     oid=oid,
@@ -3436,7 +3445,7 @@ class ProactiveBrowseOrchestrator:
                     media_key=eff_media_key,
                     sole_comment_at_share=bool(sole_comment_at_share),
                     share_date=eff_share_date,
-                    ready_event=getattr(self, "_pending_share_commit_event", None),
+                    ready_event=eff_ready_event,
                 )
                 verification_status = "under_review" if t0_under_review else "scheduled"
             elif t0_reply_state == 0:
@@ -3474,6 +3483,7 @@ class ProactiveBrowseOrchestrator:
         media_key: str = "",
         sole_comment_at_share: bool = False,
         share_date: str = "",
+        ready_event: asyncio.Event | None = None,
     ) -> ShareTargetOutcome:
         """Optionally recommend a high-scoring Bilibili video by real `@` mention in its comment section.
 
@@ -3494,6 +3504,7 @@ class ProactiveBrowseOrchestrator:
             media_key=media_key,
             sole_comment_at_share=sole_comment_at_share,
             share_date=share_date,
+            ready_event=ready_event,
         )
         return detail["outcome"]
 
@@ -3962,7 +3973,7 @@ class ProactiveBrowseOrchestrator:
             )
 
         commit_ev = asyncio.Event()
-        self._pending_share_commit_event = commit_ev
+        commit_ev_token = _SHARE_COMMIT_READY_EVENT.set(commit_ev)
         try:
             detail = await self._execute_bili_comment_at(
                 digest,
@@ -3973,6 +3984,7 @@ class ProactiveBrowseOrchestrator:
                 media_key=mkey or digest.media_key,
                 sole_comment_at_share=True,
                 share_date=self._current_usage_date(),
+                ready_event=commit_ev,
                 _lock_held=True,
             )
             outcome: ShareTargetOutcome = detail["outcome"]
@@ -3998,8 +4010,7 @@ class ProactiveBrowseOrchestrator:
                 await self.store.increment_usage(shares=1)
         finally:
             commit_ev.set()
-            if self._pending_share_commit_event is commit_ev:
-                self._pending_share_commit_event = None
+            _SHARE_COMMIT_READY_EVENT.reset(commit_ev_token)
 
         if detail.get("pending_reconcile") or outcome.reason == "pending_reconcile":
             return _result(
@@ -4078,6 +4089,7 @@ class ProactiveBrowseOrchestrator:
         channel_override: ChannelOverride = "all",
         administrator_test: bool = False,
         extra_share_note: str = "",
+        ready_event: asyncio.Event | None = None,
     ) -> ShareOutcome:
         """Execute source-platform-aware sharing (QQ Smart Hybrid × Douyin DM × Bilibili DM)."""
         digest_plat = _digest_platform(digest)
@@ -4516,6 +4528,9 @@ class ProactiveBrowseOrchestrator:
 
         if want_bili_comment_at:
             sole_comment_at = total_delivered == 0
+            eff_ready_event = (
+                ready_event if ready_event is not None else _SHARE_COMMIT_READY_EVENT.get()
+            )
             at_outcome = await self.share_via_bili_comment_at(
                 digest,
                 media=media,
@@ -4524,6 +4539,7 @@ class ProactiveBrowseOrchestrator:
                 media_key=digest.media_key,
                 sole_comment_at_share=sole_comment_at,
                 share_date=self._current_usage_date(),
+                ready_event=eff_ready_event,
             )
             if not at_outcome.skipped:
                 active_channels.append("bili_comment_at")
@@ -7022,7 +7038,7 @@ class ProactiveBrowseOrchestrator:
             watchlist_context += f"（推荐备注：{wl_note[:100]}）"
 
         commit_ev = asyncio.Event()
-        self._pending_share_commit_event = commit_ev
+        commit_ev_token = _SHARE_COMMIT_READY_EVENT.set(commit_ev)
         try:
             share_out = await self.deliver_cross_channel_share(
                 digest,
@@ -7051,8 +7067,7 @@ class ProactiveBrowseOrchestrator:
                 await self.store.increment_usage(shares=1)
         finally:
             commit_ev.set()
-            if self._pending_share_commit_event is commit_ev:
-                self._pending_share_commit_event = None
+            _SHARE_COMMIT_READY_EVENT.reset(commit_ev_token)
         if share_out.accepted:
             await self._safe_record_watch_to_companion(
                 digest, silent=False, shared=True, source_tag="watchlist", owner_recommended=True
@@ -8017,7 +8032,7 @@ class ProactiveBrowseOrchestrator:
 
                 share_reason = f"初筛评分 {cand_score}（{cand_reason}）"
                 commit_ev = asyncio.Event()
-                self._pending_share_commit_event = commit_ev
+                commit_ev_token = _SHARE_COMMIT_READY_EVENT.set(commit_ev)
                 try:
                     share_out = await self.deliver_cross_channel_share(
                         digest,
@@ -8044,8 +8059,7 @@ class ProactiveBrowseOrchestrator:
                         await self.store.increment_usage(shares=1)
                 finally:
                     commit_ev.set()
-                    if self._pending_share_commit_event is commit_ev:
-                        self._pending_share_commit_event = None
+                    _SHARE_COMMIT_READY_EVENT.reset(commit_ev_token)
 
                 if share_out.accepted:
                     shared_count += 1
@@ -8331,7 +8345,7 @@ class ProactiveBrowseOrchestrator:
             collect_thumbs=False,
         )
         commit_ev = asyncio.Event()
-        self._pending_share_commit_event = commit_ev
+        commit_ev_token = _SHARE_COMMIT_READY_EVENT.set(commit_ev)
         try:
             share_out = await self.deliver_cross_channel_share(
                 watch_res.digest,
@@ -8359,8 +8373,7 @@ class ProactiveBrowseOrchestrator:
                 await self.store.increment_usage(shares=1)
         finally:
             commit_ev.set()
-            if self._pending_share_commit_event is commit_ev:
-                self._pending_share_commit_event = None
+            _SHARE_COMMIT_READY_EVENT.reset(commit_ev_token)
 
         manual_notes: list[str] = []
         manual_non_acc = self._extract_non_accepted_channel_issues(share_out)

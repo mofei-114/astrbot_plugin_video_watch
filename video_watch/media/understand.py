@@ -4492,8 +4492,11 @@ class VideoUnderstandingEngine:
                 media_key=media.media_key,
             )
             if raw_transcript and self.config.enable_ad_filter:
-                stt_ad = filter_sponsored_segments(
-                    raw_transcript, title=media.title, desc=media.desc
+                stt_ad = await filter_sponsored_segments_async(
+                    raw_transcript,
+                    title=media.title,
+                    desc=media.desc,
+                    decision_client=getattr(self, "decision_client", None),
                 )
                 if stt_ad.is_pure_ad:
                     return _build_pure_ad_digest(
@@ -4502,7 +4505,12 @@ class VideoUnderstandingEngine:
                         reason=stt_ad.reason,
                         matched_markers=stt_ad.matched_markers,
                     )
-                transcript = stt_ad.text.strip()
+                cleaned_tr = stt_ad.text.strip()
+                transcript = (
+                    _GD2VettedText(cleaned_tr)
+                    if stt_ad.source == "gd2" and cleaned_tr
+                    else cleaned_tr
+                )
             else:
                 transcript = raw_transcript
 

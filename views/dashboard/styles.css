@@ -7321,7 +7321,20 @@ body[data-active-tab="settings"] .toast-container { bottom: 92px; }
   }
   .topbar-controls .theme-trigger {
     max-width: 100%;
+    min-width: 0;
+    overflow: hidden;
     padding: 5px 10px;
+  }
+  .topbar-controls .theme-trigger-label {
+    display: block;
+    min-width: 0;
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .topbar-controls .theme-trigger-caret {
+    flex-shrink: 0;
   }
   #btn-refresh-all {
     width: 44px;

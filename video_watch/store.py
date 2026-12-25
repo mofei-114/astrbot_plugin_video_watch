@@ -2279,6 +2279,7 @@ class WatchStore:
                     "last_error": str(row.get("last_error") or ""),
                     "comment_verification_status": "",
                     "comment_verification_rpid": 0,
+                    "comment_verification_sole_share": False,
                     "created_at": float(row["created_at"]),
                     "updated_at": float(row["updated_at"]),
                 }
@@ -2316,13 +2317,13 @@ class WatchStore:
         if not unique_bvids:
             return
 
-        latest_by_bvid: dict[str, tuple[str, int]] = {}
+        latest_by_bvid: dict[str, tuple[str, int, bool]] = {}
         chunk_size = 400
         for start in range(0, len(unique_bvids), chunk_size):
             chunk = unique_bvids[start : start + chunk_size]
             placeholders = ",".join("?" for _ in chunk)
             sql = f"""
-                SELECT rpid, bvid, status
+                SELECT rpid, bvid, status, sole_share
                 FROM comment_verifications
                 WHERE LOWER(
                     CASE
@@ -2340,6 +2341,7 @@ class WatchStore:
                     latest_by_bvid[norm_cv] = (
                         str(cv["status"] or "").strip().lower(),
                         int(cv["rpid"] or 0),
+                        bool(cv["sole_share"]),
                     )
 
         for idx, key in bili_refs:
@@ -2347,6 +2349,7 @@ class WatchStore:
             if found is not None:
                 items[idx]["comment_verification_status"] = found[0]
                 items[idx]["comment_verification_rpid"] = found[1]
+                items[idx]["comment_verification_sole_share"] = found[2]
 
     async def list_retryable_videos(
         self,
@@ -4525,6 +4528,9 @@ class WatchStore:
                 if row["digest_checked_at"] is not None
                 else None
             ),
+            "comment_verification_status": "",
+            "comment_verification_rpid": 0,
+            "comment_verification_sole_share": False,
             "created_at": float(row["created_at"]),
             "updated_at": float(row["updated_at"]),
             "score": round(float(score), 4),
@@ -4705,10 +4711,15 @@ class WatchStore:
             ),
             reverse=True,
         )
-        return [
+        items = [
             self._row_to_search_item(r, score=sc, match_backend=backend)
             for r, sc, backend in ranked[:k]
         ]
+        if items:
+            async with self._lock:
+                conn = self._require_conn()
+                await self._attach_latest_comment_verifications_locked(conn, items)
+        return items
 
     # ------------------------------------------------------------------
     # Digest Refresh Tracking & Low-Quality Candidate Pool (Issue #4)

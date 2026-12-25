@@ -31,7 +31,7 @@ _PAID_DECISION_TYPES: frozenset[str] = frozenset(
     {"openai_decision", "openai_chat_decision", "anthropic_decision"}
 )
 _FAST_DECISION_TYPES: frozenset[str] = frozenset(
-    {"gemini_decision", "system_one_decision", "system_one", "laya", "jev"}
+    {"gemini_decision", "gemini-decision", "system_one_decision", "system_one", "laya", "jev"}
 )
 _SYSTEM_ONE_DECISION_TYPES: frozenset[str] = frozenset(
     {"system_one_decision", "system_one", "laya", "jev"}
@@ -360,13 +360,15 @@ def is_fast_decision_provider(prov: Any) -> bool:
     """Return True for dedicated 0-output-token decision providers (`gemini_decision` / `system_one`)."""
     if prov is None or is_paid_decision_provider(prov):
         return False
+    if is_gemini_decision_provider(prov):
+        return True
     ptype = extract_decision_provider_type(prov).lower()
     cls_name = type(prov).__name__.lower()
     if ptype in _FAST_DECISION_TYPES:
         return True
     return any(
         tok in ptype or tok in cls_name
-        for tok in ("gemini_decision", "system_one", "laya", "jev")
+        for tok in ("gemini_decision", "gemini-decision", "system_one", "laya", "jev")
     )
 
 
@@ -1535,11 +1537,19 @@ class AstrBotDecisionClient:
         image_blocks: list[dict[str, Any]] = []
         payload: Any = state
         if images and supports_mm:
-            encoded = _encode_scaled_images(
-                images,
-                max_short_edge=max_image_edge,
-                max_images=max_images,
-            )
+            try:
+                encoded = await asyncio.to_thread(
+                    _encode_scaled_images,
+                    images,
+                    max_short_edge=max_image_edge,
+                    max_images=max_images,
+                )
+            except asyncio.CancelledError:
+                breaker.release_cancelled(was_probe=is_probe)
+                raise
+            except Exception as exc:
+                logger.debug("Decision multimodal image encoding skipped: %s", exc)
+                encoded = []
             if encoded:
                 state_text = (
                     state
@@ -1602,7 +1612,7 @@ class AstrBotDecisionClient:
         # Enforce provider-specific per-request question caps:
         # - SystemOne / JEV: hard cap 16 questions/request (HTTP 422 on >=17).
         # - Gemini Decision: safety cap 128 questions/request (prevents HTTP 400 on relays
-        #   such as hajimi.165201.xyz that enforce <=128 questions per request).
+        #   enforcing <=128 questions per request).
         max_chunk = _resolve_max_chunk(provider, ptype, total_questions=len(q_map))
         if max_chunk > 0 and len(q_map) > max_chunk:
             q_items = list(q_map.items())

@@ -666,7 +666,6 @@ async def _build_orchestrator(
         watch_config=wcfg,
         proactive_config=pcfg or ProactiveConfig(),
         dm_client=dy_dm,  # type: ignore[arg-type]
-        bili_dm_client=None,
         role_gate=role_gate,
         rng=random.Random(rng_seed),
     )
@@ -693,7 +692,6 @@ async def test_bili_qq_smart_chain_tier1_tier2_tier3_and_platform_isolation(
         douyin_share_mode="card_and_message",  # Douyin goes to Douyin DM
         douyin_target_friend_name="小明",
         bilibili_qq_share_mode="smart_video_miniapp_link",  # Bilibili defaults to QQ!
-        bilibili_share_mode="off",
     )
     orch1, api1, ctx1, bh1, dy_dm1, _br1, store1 = await _build_orchestrator(
         monkeypatch, tmp_path / "t1", bili_medias=[short_bili], pcfg=pcfg_default, onebot_client=bot1

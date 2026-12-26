@@ -294,7 +294,6 @@ async def test_run_once_bilibili_channel_fast_fails_when_all_bili_share_channels
         pcfg = ProactiveConfig(
             browse_platforms=("bilibili",),
             enable_bili_comment_at_share=False,
-            bilibili_share_mode="off",
             qq_share_mode="message_only",
             bilibili_qq_share_mode="smart_video_miniapp_link",
         )

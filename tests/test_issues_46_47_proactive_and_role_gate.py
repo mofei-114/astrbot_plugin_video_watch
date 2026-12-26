@@ -766,7 +766,6 @@ def _build_orchestrator(
         daily_share_limit=5,
         qq_share_mode="message_only",
         bilibili_qq_share_mode="link_only",
-        bilibili_share_mode="off",
         douyin_share_mode="off",
         allow_silent_browse=True,
         record_watch_to_companion=False,
@@ -1019,7 +1018,6 @@ async def test_deliver_cross_channel_share_reaches_bili_comment_at_when_dm_off()
     pcfg = ProactiveConfig(
         qq_share_mode="off",
         bilibili_qq_share_mode="off",
-        bilibili_share_mode="off",
         douyin_share_mode="off",
         enable_bili_comment_at_share=True,
         bili_comment_at_owner_mid="12345678",
@@ -1035,7 +1033,7 @@ async def test_deliver_cross_channel_share_reaches_bili_comment_at_when_dm_off()
         bili_comment=bili_comment,
     )
 
-    # High-score video reaches bili_comment_at even though bilibili_share_mode == "off"!
+    # High-score video reaches bili_comment_at via channel_override="bilibili" (Bilibili DM is retired)
     high_digest = _sample_bili_digest("BV1onlyAt0001", self_score=8.9)
     out = await orch.deliver_cross_channel_share(high_digest, channel_override="bilibili")
     assert out.accepted is True

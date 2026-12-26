@@ -385,7 +385,6 @@ async def test_issue_31_all_denied_returns_no_authorized_target_without_standalo
                 qq_share_mode="message_only",
                 bilibili_qq_share_mode="link_only",
                 douyin_share_mode="off",
-                bilibili_share_mode="off",
             ),
         )
         mc_out = await orch.deliver_cross_channel_share(

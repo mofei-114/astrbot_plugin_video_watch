@@ -1241,17 +1241,13 @@ class WatchConfig:
     bili_inter_bubble_delay_max_s: float = 2.5
     bili_include_subtitles: bool = True
     bili_include_danmaku: bool = True
-    bili_share_target_uid: str = ""
-    bili_share_target_name: str = ""
-    bili_card_fallback_to_link: bool = True
-    # 3-channel proactive share modes & QQ-first Bilibili smart share
+    # Proactive share modes & QQ-first Bilibili smart share
     qq_share_mode: str = "message_only"
     bilibili_qq_share_mode: str = "smart_video_miniapp_link"
     enable_qq_miniapp_card: bool = True
     qq_video_max_duration_s: int = 180
     max_bili_watch_duration_s: float = 1200.0
     douyin_share_mode: str = "off"
-    bilibili_share_mode: str = "off"
     browse_platforms: tuple[str, ...] = ("douyin", "bilibili")
     max_shares_per_session: int = 3
     multi_share_gap_min_s: int = 90
@@ -1425,22 +1421,19 @@ class WatchConfig:
             if src_k in browser and dst_k not in flat:
                 flat[dst_k] = browser[src_k]
 
-        # Proactive & 3-channel share matrix
+        # Proactive share matrix (retired bilibili_share_mode / bilibili_target_* /
+        # bilibili_card_fallback_to_link keys in legacy configs are silently ignored)
         for src_k, dst_k in (
             ("daily_share_limit", "daily_share_cap"),
             ("daily_watch_limit", "daily_watch_hard_cap"),
             ("douyin_target_friend_name", "dm_share_friend_name"),
             ("douyin_card_fallback_to_link", "dm_card_fallback_to_link"),
-            ("bilibili_target_uid", "bili_share_target_uid"),
-            ("bilibili_target_name", "bili_share_target_name"),
-            ("bilibili_card_fallback_to_link", "bili_card_fallback_to_link"),
             ("qq_share_mode", "qq_share_mode"),
             ("bilibili_qq_share_mode", "bilibili_qq_share_mode"),
             ("enable_qq_miniapp_card", "enable_qq_miniapp_card"),
             ("qq_video_max_duration_s", "qq_video_max_duration_s"),
             ("max_bili_watch_duration_s", "max_bili_watch_duration_s"),
             ("douyin_share_mode", "douyin_share_mode"),
-            ("bilibili_share_mode", "bilibili_share_mode"),
             ("browse_platforms", "browse_platforms"),
             ("max_shares_per_session", "max_shares_per_session"),
             ("multi_share_gap_min_s", "multi_share_gap_min_s"),
@@ -1859,16 +1852,6 @@ class WatchConfig:
             bili_include_danmaku=_safe_bool(
                 cfg.get("bili_include_danmaku"), defaults.bili_include_danmaku
             ),
-            bili_share_target_uid=str(
-                cfg.get("bili_share_target_uid", defaults.bili_share_target_uid) or ""
-            ).strip(),
-            bili_share_target_name=str(
-                cfg.get("bili_share_target_name", defaults.bili_share_target_name) or ""
-            ).strip(),
-            bili_card_fallback_to_link=_safe_bool(
-                cfg.get("bili_card_fallback_to_link"),
-                defaults.bili_card_fallback_to_link,
-            ),
             qq_share_mode=str(
                 cfg.get("qq_share_mode", defaults.qq_share_mode) or defaults.qq_share_mode
             ).strip(),
@@ -1894,10 +1877,6 @@ class WatchConfig:
             douyin_share_mode=str(
                 cfg.get("douyin_share_mode", defaults.douyin_share_mode)
                 or defaults.douyin_share_mode
-            ).strip(),
-            bilibili_share_mode=str(
-                cfg.get("bilibili_share_mode", defaults.bilibili_share_mode)
-                or defaults.bilibili_share_mode
             ).strip(),
             browse_platforms=browse_plats,
             max_shares_per_session=parse_cap_int(

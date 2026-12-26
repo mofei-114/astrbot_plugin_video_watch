@@ -18,11 +18,9 @@ from .bridge import (
     redact_identifier,
 )
 from .proactive import (
-    VALID_BILIBILI_SHARE_MODES,
     VALID_DM_SHARE_MODES,
     VALID_DOUYIN_SHARE_MODES,
     VALID_QQ_SHARE_MODES,
-    BilibiliShareMode,
     BrowseRunResult,
     ChannelOverride,
     DouyinShareMode,
@@ -46,7 +44,6 @@ from .reactive import (
 
 __all__ = [
     "BILIBILI_PLATFORM_NAMES",
-    "BilibiliShareMode",
     "BrowseRunResult",
     "CIRCUIT_BILI_AUTH_EXPIRED",
     "CIRCUIT_BILI_RATE_LIMIT",
@@ -70,7 +67,6 @@ __all__ = [
     "ShareOutcome",
     "ShareTargetOutcome",
     "ThumbnailLruCache",
-    "VALID_BILIBILI_SHARE_MODES",
     "VALID_COMPANION_PURPOSES",
     "VALID_DM_SHARE_MODES",
     "VALID_DOUYIN_SHARE_MODES",

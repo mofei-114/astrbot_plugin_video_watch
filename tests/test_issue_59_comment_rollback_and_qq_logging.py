@@ -781,7 +781,6 @@ async def test_proactive_partial_success_qq_skipped_bili_comment_at_sole_rollbac
         pcfg = ProactiveConfig(
             qq_share_mode="message_only",
             bilibili_qq_share_mode="link_only",
-            bilibili_share_mode="off",
             douyin_share_mode="off",
             enable_bili_comment_at_share=True,
             bili_comment_at_owner_mid="123456",
@@ -902,7 +901,6 @@ async def test_proactive_qq_succeeded_plus_bili_comment_at_swallowed_does_not_ro
         pcfg = ProactiveConfig(
             qq_share_mode="message_only",
             bilibili_qq_share_mode="link_only",
-            bilibili_share_mode="off",
             douyin_share_mode="off",
             enable_bili_comment_at_share=True,
             bili_comment_at_owner_mid="123456",

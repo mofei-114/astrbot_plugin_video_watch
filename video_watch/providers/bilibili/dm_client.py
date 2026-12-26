@@ -1,5 +1,11 @@
 """Pure-HTTP Bilibili Web DM client (`api.vc.bilibili.com`, zero browser required).
 
+RETIRED / DEPRECATED (v1.5.x):
+- Bilibili DM proactive sharing and platform adapter integration have been retired.
+- This module is intentionally retained during the v1.5.x patch cycle to preserve
+  compatibility with existing risk-hub hooks and low-level unit tests; full removal
+  is deferred to a future major release.
+
 Supports:
 - Recent DM friend list + batch nickname/avatar resolution (for Visual Setup Wizard)
 - Incremental inbound polling (`fetch_session_msgs`) decoding text, images, stickers,

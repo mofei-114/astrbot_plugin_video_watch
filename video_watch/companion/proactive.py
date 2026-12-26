@@ -52,7 +52,6 @@ from ..providers.base import (
 )
 from ..providers.bilibili.comment_client import build_at_mention_payload
 from ..providers.bilibili.comment_verify import CommentVisibilityVerifier
-from ..providers.bilibili.dm_client import BilibiliDmClient
 from ..providers.bilibili.http_client import (
     BilibiliHttpClient,
     estimate_qq_video_feasibility,
@@ -108,7 +107,6 @@ BilibiliQqShareMode = Literal[
 ]
 DmShareMode = Literal["off", "card_only", "message_only", "card_and_message"]
 DouyinShareMode = DmShareMode
-BilibiliShareMode = DmShareMode
 ChannelOverride = Literal["all", "qq", "douyin", "bilibili", "none"]
 PlatformFilter = Literal["all", "douyin", "bilibili"]
 
@@ -128,7 +126,6 @@ VALID_DM_SHARE_MODES: frozenset[str] = frozenset(
     {"off", "card_only", "message_only", "card_and_message"}
 )
 VALID_DOUYIN_SHARE_MODES = VALID_DM_SHARE_MODES
-VALID_BILIBILI_SHARE_MODES = VALID_DM_SHARE_MODES
 
 _SCOPED_PAGE_SUFFIX_RE = re.compile(r":p\d+$", re.IGNORECASE)
 _SAFE_TEMP_STEM_RE = re.compile(r"[^A-Za-z0-9_-]+")
@@ -404,16 +401,11 @@ class ProactiveConfig:
     archive_after_days: int = 180
     archive_max_importance: float = 0.6
 
-    # Optional Douyin & Bilibili DM channels
+    # Optional Douyin DM channel
     douyin_share_mode: DouyinShareMode = "off"
     douyin_card_fallback_to_link: bool = True
     douyin_target_friend_name: str = ""
     douyin_target_user_id: str = ""
-
-    bilibili_share_mode: BilibiliShareMode = "off"
-    bilibili_card_fallback_to_link: bool = True
-    bilibili_target_uid: str = ""
-    bilibili_target_name: str = ""
 
     cross_channel_context_hint: bool = True
 
@@ -481,9 +473,9 @@ class ProactiveConfig:
         if dy_mode not in VALID_DOUYIN_SHARE_MODES:
             dy_mode = "off"
 
-        bi_mode = str(pro.get("bilibili_share_mode") or "off").strip().lower()
-        if bi_mode not in VALID_BILIBILI_SHARE_MODES:
-            bi_mode = "off"
+        # Retired Bilibili DM keys (`bilibili_share_mode`, `bilibili_target_uid`,
+        # `bilibili_target_name`, `bilibili_card_fallback_to_link`, `bilibili_dm`)
+        # are intentionally ignored for backward compatibility with legacy configs.
 
         gap_min = _i(pro, "multi_share_gap_min_s", 90, lo=0)
         gap_max = max(gap_min, _i(pro, "multi_share_gap_max_s", 360, lo=0))
@@ -607,10 +599,6 @@ class ProactiveConfig:
             douyin_card_fallback_to_link=_b(pro, "douyin_card_fallback_to_link", True),
             douyin_target_friend_name=str(pro.get("douyin_target_friend_name") or "").strip(),
             douyin_target_user_id=str(pro.get("douyin_target_user_id") or "").strip(),
-            bilibili_share_mode=bi_mode,  # type: ignore[arg-type]
-            bilibili_card_fallback_to_link=_b(pro, "bilibili_card_fallback_to_link", True),
-            bilibili_target_uid=str(pro.get("bilibili_target_uid") or "").strip(),
-            bilibili_target_name=str(pro.get("bilibili_target_name") or "").strip(),
             cross_channel_context_hint=_b(pro, "cross_channel_context_hint", True),
         )
 
@@ -1203,7 +1191,6 @@ class ProactiveBrowseOrchestrator:
         proactive_config: ProactiveConfig,
         dm_client: DouyinDmClient | None = None,
         bili_http_client: BilibiliHttpClient | None = None,
-        bili_dm_client: BilibiliDmClient | None = None,
         bili_comment_client: Any | None = None,
         comment_verifier: CommentVisibilityVerifier | None = None,
         role_gate: RoleBrowseGate | None = None,
@@ -1223,7 +1210,6 @@ class ProactiveBrowseOrchestrator:
         self.proactive_config = proactive_config
         self.dm_client = dm_client
         self.bili_http_client = bili_http_client
-        self.bili_dm_client = bili_dm_client
         self.bili_comment_client = bili_comment_client
         self.comment_verifier = comment_verifier
         self.role_gate = role_gate
@@ -2065,14 +2051,13 @@ class ProactiveBrowseOrchestrator:
         self._stop_event.clear()
         self._task = asyncio.create_task(self._background_loop(), name="video_watch_proactive")
         logger.info(
-            "Started video proactive browse loop (interval=%dm ±%dm, platforms=%s, qq=%s, bili_qq=%s, douyin=%s, bili_dm=%s, role_gate=%s, dry_run=%s)",
+            "Started video proactive browse loop (interval=%dm ±%dm, platforms=%s, qq=%s, bili_qq=%s, douyin=%s, role_gate=%s, dry_run=%s)",
             self.proactive_config.interval_minutes,
             self.proactive_config.jitter_minutes,
             self.proactive_config.browse_platforms,
             self.proactive_config.qq_share_mode,
             self.proactive_config.bilibili_qq_share_mode,
             self.proactive_config.douyin_share_mode,
-            self.proactive_config.bilibili_share_mode,
             self.role_gate.config.gate_mode if self.role_gate is not None else "none",
             self.proactive_config.dry_run,
         )
@@ -2282,15 +2267,6 @@ class ProactiveBrowseOrchestrator:
             return self.watch_config.dm_watched_conversations[0]
         return ""
 
-    def _resolve_bili_target_uid(self) -> str:
-        if self.proactive_config.bilibili_target_uid:
-            return self.proactive_config.bilibili_target_uid
-        if self.watch_config.bili_share_target_uid:
-            return self.watch_config.bili_share_target_uid
-        if self.watch_config.bili_watched_uids:
-            return self.watch_config.bili_watched_uids[0]
-        return ""
-
     async def _confirm_companion_deliveries(
         self, msg_out: ShareOutcome
     ) -> tuple[bool, str, DeliveryWaitResult | None, set[str] | None]:
@@ -2469,45 +2445,41 @@ class ProactiveBrowseOrchestrator:
         *,
         digest_platform: str,
         channel_override: str,
-    ) -> tuple[bool, bool, bool]:
-        """Source-platform-aware channel routing (`want_douyin, want_bili, want_qq`).
+    ) -> tuple[bool, bool]:
+        """Source-platform-aware channel routing (`want_douyin, want_qq`).
 
         Fixes platform-blind routing:
         - Bilibili videos NEVER trigger Douyin DM unless `channel_override == "douyin"`.
-        - Douyin videos NEVER trigger Bilibili DM unless `channel_override == "bilibili"`.
-        - Bilibili videos default to QQ via `bilibili_qq_share_mode` unless explicitly routed
-          solely to Bilibili DM (`qq_share_mode == "off"` and `bilibili_share_mode != "off"`).
+        - Bilibili videos default to QQ via `bilibili_qq_share_mode` (or `qq_share_mode`).
+        - `channel_override == "bilibili"` routes solely to Bilibili comment-`@` sharing
+          (`enable_bili_comment_at_share` in `_deliver_cross_channel_share`); Bilibili DM is retired.
         """
         pcfg = self.proactive_config
         eff = (channel_override or "all").strip().lower()
         if eff == "none":
-            return False, False, False
+            return False, False
         if eff not in ("all", "qq", "douyin", "bilibili"):
             eff = "all"
 
         if eff == "douyin":
-            return pcfg.douyin_share_mode != "off", False, False
+            return pcfg.douyin_share_mode != "off", False
         if eff == "bilibili":
-            return False, pcfg.bilibili_share_mode != "off", False
+            return False, False
         if eff == "qq":
             qq_active = pcfg.qq_share_mode != "off" or (
                 digest_platform == "bilibili" and pcfg.bilibili_qq_share_mode != "off"
             )
-            return False, False, qq_active
+            return False, qq_active
 
         # eff == "all": source-platform-aware routing
         if digest_platform == "bilibili":
-            want_bili = pcfg.bilibili_share_mode != "off"
-            if want_bili and pcfg.qq_share_mode == "off":
-                want_qq = False
-            else:
-                want_qq = (pcfg.bilibili_qq_share_mode != "off") or (pcfg.qq_share_mode != "off")
-            return False, want_bili, want_qq
+            want_qq = (pcfg.bilibili_qq_share_mode != "off") or (pcfg.qq_share_mode != "off")
+            return False, want_qq
 
         # Douyin video
         want_douyin = pcfg.douyin_share_mode != "off"
         want_qq = pcfg.qq_share_mode != "off"
-        return want_douyin, False, want_qq
+        return want_douyin, want_qq
 
     async def _safe_load_interest_profile(self) -> InterestProfile:
         """Load editable persona-driven interest profile from store (fail-open)."""
@@ -4111,7 +4083,7 @@ class ProactiveBrowseOrchestrator:
         safe_mid = _safe_temp_media_stem(digest_mid)
         canonical_url = _digest_canonical_url(digest)
 
-        want_douyin, want_bili, want_qq = self._resolve_channel_flags(
+        want_douyin, want_qq = self._resolve_channel_flags(
             digest_platform=digest_plat,
             channel_override=channel_override,
         )
@@ -4121,7 +4093,7 @@ class ProactiveBrowseOrchestrator:
             and channel_override in ("all", "bilibili")
         )
 
-        if not want_douyin and not want_bili and not want_qq and not want_bili_comment_at:
+        if not want_douyin and not want_qq and not want_bili_comment_at:
             return ShareOutcome(
                 accepted=False,
                 channel="none",
@@ -4320,196 +4292,7 @@ class ProactiveBrowseOrchestrator:
                     )
 
         # ------------------------------------------------------------------
-        # Step 2: Bilibili DM Channel (optional legacy/advanced channel)
-        # ------------------------------------------------------------------
-        bili_card_sent = False
-        if want_bili:
-            active_channels.append("bilibili")
-            bi_mode = self.proactive_config.bilibili_share_mode
-            bili_uid = self._resolve_bili_target_uid()
-            bili_targets_override = [bili_uid] if bili_uid else None
-
-            if bi_mode in ("card_only", "card_and_message"):
-                card_ok = False
-                fallback_recommended = True
-                bili_blocked, bili_block_note = await self._bili_circuit_status()
-
-                if bili_blocked:
-                    fallback_recommended = False
-                    total_skipped += 1
-                    combined_outcomes.append(
-                        ShareTargetOutcome(
-                            target_redacted=redact_identifier(bili_uid) or "bili_friend",
-                            channel="bilibili_card",
-                            accepted=False,
-                            skipped=True,
-                            reason=f"circuit_open:{bili_block_note}",
-                        )
-                    )
-                elif self.bili_dm_client is None or not bili_uid:
-                    total_failed += 1
-                    combined_outcomes.append(
-                        ShareTargetOutcome(
-                            target_redacted=redact_identifier(bili_uid) or "bili_friend",
-                            channel="bilibili_card",
-                            accepted=False,
-                            reason="bili_dm_client_or_uid_unconfigured",
-                        )
-                    )
-                elif digest_plat != "bilibili":
-                    fallback_recommended = True
-                    total_skipped += 1
-                    combined_outcomes.append(
-                        ShareTargetOutcome(
-                            target_redacted=redact_identifier(bili_uid),
-                            channel="bilibili_card",
-                            accepted=False,
-                            skipped=True,
-                            reason="cross_platform_native_card_unsupported",
-                        )
-                    )
-                else:
-                    try:
-                        target_media = (
-                            media if (media is not None and media.platform == "bilibili") else digest_mid
-                        )
-                        card_res = await self.bili_dm_client.share_video_card(
-                            bili_uid,
-                            target_media,
-                            title=digest.title_or_desc,
-                            author=digest.author_name,
-                        )
-                        card_ok = bool(card_res.ok)
-                        fallback_recommended = bool(card_res.fallback_recommended)
-                        if card_ok:
-                            bili_card_sent = True
-                            total_delivered += 1
-                            combined_outcomes.append(
-                                ShareTargetOutcome(
-                                    target_redacted=redact_identifier(bili_uid),
-                                    channel="bilibili_card",
-                                    accepted=True,
-                                    reason="native_bili_card_sent",
-                                )
-                            )
-                        else:
-                            total_failed += 1
-                            combined_outcomes.append(
-                                ShareTargetOutcome(
-                                    target_redacted=redact_identifier(bili_uid),
-                                    channel="bilibili_card",
-                                    accepted=False,
-                                    reason=str(card_res.error or "bili_card_share_failed"),
-                                )
-                            )
-                    except RateLimitError as exc:
-                        await self.store.open_circuit(
-                            CIRCUIT_BILI_RATE_LIMIT,
-                            str(exc),
-                            cooldown_seconds=self.proactive_config.captcha_cooldown_s,
-                        )
-                        fallback_recommended = False
-                        total_failed += 1
-                        combined_outcomes.append(
-                            ShareTargetOutcome(
-                                target_redacted=redact_identifier(bili_uid),
-                                channel="bilibili_card",
-                                accepted=False,
-                                reason=f"bili_rate_limited:{exc}",
-                            )
-                        )
-                    except AuthExpiredError as exc:
-                        await self.store.open_circuit(
-                            CIRCUIT_BILI_AUTH_EXPIRED,
-                            str(exc),
-                            cooldown_seconds=self.proactive_config.login_wall_cooldown_s,
-                        )
-                        fallback_recommended = False
-                        total_failed += 1
-                        combined_outcomes.append(
-                            ShareTargetOutcome(
-                                target_redacted=redact_identifier(bili_uid),
-                                channel="bilibili_card",
-                                accepted=False,
-                                reason=f"bili_auth_expired:{exc}",
-                            )
-                        )
-                    except Exception as exc:
-                        total_failed += 1
-                        combined_outcomes.append(
-                            ShareTargetOutcome(
-                                target_redacted=redact_identifier(bili_uid),
-                                channel="bilibili_card",
-                                accepted=False,
-                                reason=f"bili_card_exception:{type(exc).__name__}",
-                            )
-                        )
-
-                if (
-                    bi_mode == "card_only"
-                    and not card_ok
-                    and fallback_recommended
-                    and self.proactive_config.bilibili_card_fallback_to_link
-                    and self.bili_dm_client is not None
-                    and bili_uid
-                ):
-                    try:
-                        title_prefix = (digest.title_or_desc or "").strip()[:80]
-                        link_msg = f"{title_prefix}\n{canonical_url}".strip()
-                        keys = await self.bili_dm_client.send_text(bili_uid, link_msg)
-                        if keys:
-                            total_delivered += 1
-                            combined_outcomes.append(
-                                ShareTargetOutcome(
-                                    target_redacted=redact_identifier(bili_uid),
-                                    channel="bilibili_link_fallback",
-                                    accepted=True,
-                                    reason="card_fallback_link_sent",
-                                )
-                            )
-                    except Exception as exc:
-                        logger.warning("Bilibili card_only link fallback failed: %s", exc)
-
-            if bi_mode in ("message_only", "card_and_message"):
-                include_bi_url = (
-                    True
-                    if bi_mode == "message_only"
-                    else (not bili_card_sent and self.proactive_config.bilibili_card_fallback_to_link)
-                )
-                bi_note = (
-                    "我刚在B站私信里把这条视频卡片分享给了对方"
-                    if (bi_mode == "card_and_message" and bili_card_sent)
-                    else ""
-                )
-                bi_msg_out = await self._invoke_submit_proactive_share(
-                    digest,
-                    reason=reason,
-                    target_user_ids_override=bili_targets_override,
-                    platform_filter="bilibili",
-                    include_url=include_bi_url,
-                    extra_context_note=bi_note,
-                    administrator_test=administrator_test,
-                )
-                total_delivered += bi_msg_out.delivered_count
-                total_skipped += bi_msg_out.skipped_count
-                total_failed += bi_msg_out.failed_count
-                if bi_msg_out.outcomes:
-                    for item in bi_msg_out.outcomes:
-                        item.channel = f"bilibili:{item.channel}"
-                        combined_outcomes.append(item)
-                else:
-                    combined_outcomes.append(
-                        ShareTargetOutcome(
-                            target_redacted=redact_identifier(bili_uid) or "bilibili",
-                            channel=f"bilibili:{bi_msg_out.channel}",
-                            accepted=bi_msg_out.accepted,
-                            skipped=not bi_msg_out.accepted and bi_msg_out.failed_count == 0,
-                            reason=bi_msg_out.reason,
-                        )
-                    )
-
-        # ------------------------------------------------------------------
-        # Step 3: QQ Channel (Smart 3-Tier Bilibili Chain + Zero-Orphan Ordering)
+        # Step 2: QQ Channel (Smart 3-Tier Bilibili Chain + Zero-Orphan Ordering)
         # ------------------------------------------------------------------
         qq_out_reason = ""
         if want_qq:
@@ -4519,7 +4302,6 @@ class ProactiveBrowseOrchestrator:
                 media=media,
                 reason=reason,
                 douyin_card_sent=douyin_card_sent,
-                bili_card_sent=bili_card_sent,
                 administrator_test=administrator_test,
                 extra_share_note=extra_share_note,
             )
@@ -4644,7 +4426,6 @@ class ProactiveBrowseOrchestrator:
         media: VideoMedia | None,
         reason: str,
         douyin_card_sent: bool,
-        bili_card_sent: bool,
         administrator_test: bool,
         extra_share_note: str = "",
     ) -> ShareOutcome:
@@ -4664,14 +4445,13 @@ class ProactiveBrowseOrchestrator:
         digest_plat = _digest_platform(digest)
         qq_mode = self.proactive_config.qq_share_mode
 
-        # Cross-channel chat-only mode when native card was already sent in Douyin/Bilibili DM
-        if (bili_card_sent or douyin_card_sent) and qq_mode == "message_only":
+        # Cross-channel chat-only mode when native card was already sent in Douyin DM
+        if douyin_card_sent and qq_mode == "message_only":
             return await self._deliver_qq_text_only(
                 digest=digest,
                 reason=reason,
                 include_url=self.proactive_config.qq_message_include_url,
                 douyin_card_sent=douyin_card_sent,
-                bili_card_sent=bili_card_sent,
                 administrator_test=administrator_test,
                 extra_note=extra_share_note,
             )
@@ -4698,7 +4478,7 @@ class ProactiveBrowseOrchestrator:
             )
 
         # Smart 3-Tier Bilibili -> QQ Chain
-        if digest_plat == "bilibili" and not bili_card_sent:
+        if digest_plat == "bilibili":
             smart_mode = self.proactive_config.bilibili_qq_share_mode
             if smart_mode == "off":
                 smart_mode = (
@@ -4729,7 +4509,6 @@ class ProactiveBrowseOrchestrator:
             reason=reason,
             include_url=self.proactive_config.qq_message_include_url,
             douyin_card_sent=douyin_card_sent,
-            bili_card_sent=bili_card_sent,
             administrator_test=administrator_test,
             extra_note=extra_share_note,
         )
@@ -4741,7 +4520,6 @@ class ProactiveBrowseOrchestrator:
         reason: str,
         include_url: bool,
         douyin_card_sent: bool,
-        bili_card_sent: bool,
         administrator_test: bool,
         extra_note: str = "",
     ) -> ShareOutcome:
@@ -4750,8 +4528,6 @@ class ProactiveBrowseOrchestrator:
             context_bits.append(extra_note.strip())
         if douyin_card_sent and self.proactive_config.cross_channel_context_hint:
             context_bits.append("我刚在抖音私信里把这条视频卡片分享给了对方")
-        if bili_card_sent and self.proactive_config.cross_channel_context_hint:
-            context_bits.append("我刚在B站私信里把这条视频卡片分享给了对方")
         qq_note = "；".join(context_bits)
 
         qq_msg_out = await self._invoke_submit_proactive_share(
@@ -4825,7 +4601,6 @@ class ProactiveBrowseOrchestrator:
                 reason=reason,
                 include_url=True,
                 douyin_card_sent=False,
-                bili_card_sent=False,
                 administrator_test=administrator_test,
                 extra_note=extra_share_note,
             )
@@ -7147,16 +6922,11 @@ class ProactiveBrowseOrchestrator:
             channel_override in ("all", "douyin")
             and self.proactive_config.douyin_share_mode != "off"
         )
-        want_bili = (
-            channel_override in ("all", "bilibili")
-            and self.proactive_config.bilibili_share_mode != "off"
-        )
         enabled = [
             plat
             for flag, plat in (
                 (want_qq, "aiocqhttp"),
                 (want_douyin, "douyin"),
-                (want_bili, "bilibili"),
             )
             if flag
         ]
@@ -7253,7 +7023,6 @@ class ProactiveBrowseOrchestrator:
                 eff_channel == "bilibili"
                 and not eff_dry_run
                 and not self.proactive_config.enable_bili_comment_at_share
-                and self.proactive_config.bilibili_share_mode == "off"
             ):
                 self._last_status = "all_channels_disabled"
                 return BrowseRunResult(
@@ -7261,7 +7030,7 @@ class ProactiveBrowseOrchestrator:
                     keyword=keyword,
                     dry_run=eff_dry_run,
                     notes=[
-                        "未启用任何 B 站分享通道（enable_bili_comment_at_share=false 且 bilibili_share_mode=off），已跳过下载与看片"
+                        "未启用 B 站评论区 @ 分享通道（enable_bili_comment_at_share=false），已跳过下载与看片"
                     ],
                 )
 
@@ -7327,7 +7096,6 @@ class ProactiveBrowseOrchestrator:
             only_bili_comment_at = (
                 eff_channel == "bilibili"
                 and self.proactive_config.enable_bili_comment_at_share
-                and self.proactive_config.bilibili_share_mode == "off"
             )
             role_decision: RoleBrowseDecision | None = None
             if self.role_gate is not None and not bypass_role_gate:
@@ -8473,8 +8241,6 @@ class ProactiveBrowseOrchestrator:
             "daily_activity_cap": self.proactive_config.daily_activity_cap,
             "douyin_share_mode": self.proactive_config.douyin_share_mode,
             "douyin_card_fallback_to_link": self.proactive_config.douyin_card_fallback_to_link,
-            "bilibili_share_mode": self.proactive_config.bilibili_share_mode,
-            "bilibili_card_fallback_to_link": self.proactive_config.bilibili_card_fallback_to_link,
             "cross_channel_context_hint": self.proactive_config.cross_channel_context_hint,
             "last_status": self._last_status,
             "last_role_decision": (

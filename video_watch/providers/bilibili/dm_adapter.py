@@ -1,5 +1,12 @@
 """AstrBot native platform adapter for Bilibili DM (@register_platform_adapter("bilibili")).
 
+RETIRED / DEPRECATED (v1.5.x):
+- Bilibili DM platform integration is retired (`POST /platform/toggle` returns
+  `code="bilibili_dm_retired"`).
+- This module is intentionally retained during the v1.5.x patch cycle to keep
+  the v1.5.3 risk-hub hooks and compatibility tests stable; physical removal is
+  deferred to a future major release.
+
 100% pure HTTP (`api.vc.bilibili.com` — ZERO browser required!) implementing every
 AstrBot 4.29.4 and `private_companion` contract:
 - Exact 3-arg Platform.__init__(platform_config, platform_settings, event_queue)

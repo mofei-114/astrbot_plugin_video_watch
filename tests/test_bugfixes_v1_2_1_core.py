@@ -299,7 +299,6 @@ async def test_multi_target_qq_delivery_waits_with_exact_uid_and_filters_attachm
             media=media,
             reason="test",
             douyin_card_sent=False,
-            bili_card_sent=False,
             administrator_test=False,
         )
         assert res.accepted is True

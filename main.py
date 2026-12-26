@@ -1247,7 +1247,6 @@ class VideoWatchPlugin(Star):
             "watch_config": self.watch_config,
             "proactive_config": self.proactive_config,
             "dm_client": self.dm_client,
-            "bili_dm_client": None,
             "bili_comment_client": self.bili_comment_client,
             "comment_verifier": self.comment_verifier,
             "role_gate": self.role_gate,

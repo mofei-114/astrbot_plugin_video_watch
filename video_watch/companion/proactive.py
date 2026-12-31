@@ -4250,7 +4250,26 @@ class ProactiveBrowseOrchestrator:
                                     reason="card_fallback_link_sent",
                                 )
                             )
+                        else:
+                            total_failed += 1
+                            combined_outcomes.append(
+                                ShareTargetOutcome(
+                                    target_redacted=redact_identifier(friend_name),
+                                    channel="douyin_link_fallback",
+                                    accepted=False,
+                                    reason="card_fallback_link_rejected",
+                                )
+                            )
                     except Exception as exc:
+                        total_failed += 1
+                        combined_outcomes.append(
+                            ShareTargetOutcome(
+                                target_redacted=redact_identifier(friend_name),
+                                channel="douyin_link_fallback",
+                                accepted=False,
+                                reason=f"card_fallback_link_failed:{type(exc).__name__}",
+                            )
+                        )
                         logger.warning("Douyin card_only link fallback failed: %s", exc)
 
             if dy_mode in ("message_only", "card_and_message"):
